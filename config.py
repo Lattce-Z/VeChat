@@ -11,8 +11,8 @@ TCP_PORT = 5000
 ENCODING = "utf-8"
 NICKNAME = "user"
 
-# 协议版本号：hello 里携带，双方必须一致，否则握手失败
-PROTOCOL_VERSION = 1
+# 协议版本号：hello 里携带，双方必须一致，否则握手失败（v2 = 身份密钥 + 签名）
+PROTOCOL_VERSION = 2
 # 握手超时：建链后这么久还没完成公钥交换就放弃这条连接
 HELLO_TIMEOUT = 5.0
 
@@ -45,6 +45,7 @@ FILE_PROGRESS_INTERVAL = 0.1         # 进度事件最小间隔（秒）
 
 # ---------- 本地配置 ----------
 SETTINGS_FILE = "settings.json"
+IDENTITY_FILE = "identity.json"      # 长期身份密钥（Ed25519），不要外传
 
 
 def app_dir() -> Path:

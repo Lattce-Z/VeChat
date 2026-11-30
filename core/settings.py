@@ -121,3 +121,32 @@ def save_settings(data: dict, path=None) -> bool:
             return False
         return _write_atomic(fallback / SETTINGS_FILE, merged)
     return False
+
+
+# ---------- 已信任的对方身份（TOFU） ----------
+
+def get_trusted_identity(node_id: str):
+    """返回之前记录的对方身份公钥（base64）；没有记录返回 None。"""
+    if not isinstance(node_id, str) or not node_id:
+        return None
+    data = load_settings()
+    table = data.get("trusted_fingerprints")
+    if not isinstance(table, dict):
+        return None
+    value = table.get(node_id)
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def set_trusted_identity(node_id: str, identity_b64: str) -> bool:
+    """记录 / 更新某个节点的对方身份公钥。"""
+    if not isinstance(node_id, str) or not node_id:
+        return False
+    if not isinstance(identity_b64, str) or not identity_b64:
+        return False
+    data = load_settings()
+    table = data.get("trusted_fingerprints")
+    table = dict(table) if isinstance(table, dict) else {}
+    table[node_id] = identity_b64
+    return save_settings({"trusted_fingerprints": table})

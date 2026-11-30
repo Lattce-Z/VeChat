@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from core import settings as settings_mod
 
@@ -51,6 +52,48 @@ class SettingsTest(unittest.TestCase):
         settings_mod.save_settings({"nickname": "dave"}, path=self.path)
         leftovers = [p.name for p in self.dir.iterdir() if p.name.endswith(".tmp")]
         self.assertEqual(leftovers, [])
+
+
+class TrustedIdentityTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self._patcher = mock.patch.object(settings_mod, "app_dir", lambda: self.dir)
+        self._patcher.start()
+
+    def tearDown(self):
+        self._patcher.stop()
+        self._tmp.cleanup()
+
+    def test_unknown_node_has_none(self):
+        self.assertIsNone(settings_mod.get_trusted_identity("nope"))
+
+    def test_store_and_read_back(self):
+        identity = "AAAA" + "A" * 40
+        self.assertTrue(settings_mod.set_trusted_identity("node1", identity))
+        self.assertEqual(settings_mod.get_trusted_identity("node1"), identity)
+        self.assertIsNone(settings_mod.get_trusted_identity("node2"))
+
+    def test_update_overwrites(self):
+        settings_mod.set_trusted_identity("node1", "old")
+        settings_mod.set_trusted_identity("node1", "new")
+        self.assertEqual(settings_mod.get_trusted_identity("node1"), "new")
+
+    def test_two_nodes_kept(self):
+        settings_mod.set_trusted_identity("node1", "a")
+        settings_mod.set_trusted_identity("node2", "b")
+        self.assertEqual(settings_mod.get_trusted_identity("node1"), "a")
+        self.assertEqual(settings_mod.get_trusted_identity("node2"), "b")
+
+    def test_nickname_survives_trust_update(self):
+        settings_mod.save_settings({"nickname": "alice"})
+        settings_mod.set_trusted_identity("node1", "a")
+        self.assertEqual(settings_mod.load_settings()["nickname"], "alice")
+
+    def test_invalid_args_rejected(self):
+        self.assertFalse(settings_mod.set_trusted_identity("", "a"))
+        self.assertFalse(settings_mod.set_trusted_identity("node1", ""))
+        self.assertFalse(settings_mod.set_trusted_identity(None, None))
 
 
 if __name__ == "__main__":

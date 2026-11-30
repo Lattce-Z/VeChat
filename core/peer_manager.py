@@ -21,7 +21,7 @@ from pathlib import Path
 from config import (BROADCAST_PREFIX, BROADCAST_TARGETS, DISCOVERY_PORT,
                     DISCOVERY_PORT_SPAN, DISCOVERY_TIMEOUT, MAX_FILE_SIZE,
                     TCP_PORT)
-from core import protocol
+from core import crypto, identity as identity_mod, protocol, settings
 from core.files import sanitize_filename
 from core.session import Session, SessionClosed
 from core.tcp_peer import TcpPeer
@@ -52,7 +52,16 @@ class PeerManager:
         self.port = None
         self.nickname = nickname
         self._discovery_port = discovery_port
-        self.node_id = uuid.uuid4().hex
+
+        # 长期身份：每个昵称一份 Ed25519 密钥 + 稳定 node_id；读写失败退化为内存身份
+        try:
+            identity = identity_mod.load_identity(nickname)
+            self.node_id = identity.node_id
+            self._identity_priv = identity.private_key
+        except Exception:
+            self._identity_priv = crypto.generate_identity_private()
+            self.node_id = uuid.uuid4().hex
+        self._identity_pub_b64 = crypto.identity_public_b64(self._identity_priv)
 
         self.event_queue = queue.Queue()
         self._lock = threading.RLock()
@@ -155,6 +164,8 @@ class PeerManager:
                     "state": state,
                     "encrypted": bool(fingerprint),
                     "fingerprint": fingerprint or "",
+                    "identity_fingerprint": (session.identity_fingerprint
+                                             if connected else ""),
                 })
             return result
 
@@ -281,6 +292,8 @@ class PeerManager:
             self_nickname=self.nickname,
             self_tcp_port=self.port,
             is_dialer=is_dialer,
+            identity_priv=self._identity_priv,
+            identity_pub_b64=self._identity_pub_b64,
             on_ready=self._on_session_ready,
             on_chat=self._on_session_chat,
             on_file_begin=self._on_file_begin,
@@ -298,6 +311,41 @@ class PeerManager:
     # ---------- 会话回调（网络线程，只许塞事件） ----------
     def _on_session_ready(self, session):
         node_id = session.node_id
+
+        # TOFU：对方身份公钥第一次见就记下，之后再变就拒绝并告警
+        trusted = settings.get_trusted_identity(node_id)
+        if trusted is not None and trusted != session.peer_identity_b64:
+            with self._lock:
+                rec = self._peers.get(node_id)
+                if rec is None:
+                    self._peers[node_id] = PeerRecord(
+                        node_id=node_id, nickname=session.nickname,
+                        ip=session.addr[0], tcp_port=session.peer_tcp_port,
+                        last_seen=time.time(), online=True)
+                else:
+                    rec.nickname = session.nickname
+                    rec.ip = session.addr[0]
+                    rec.tcp_port = session.peer_tcp_port
+                    rec.last_seen = time.time()
+                    rec.online = True
+            self._emit({
+                "type": "fingerprint_changed",
+                "node_id": node_id,
+                "nickname": session.nickname,
+                "ip": session.addr[0],
+                "tcp_port": session.peer_tcp_port,
+                "previous_identity": trusted,
+                "previous_fingerprint": crypto.identity_fingerprint(trusted),
+                "current_identity": session.peer_identity_b64,
+                "current_fingerprint": session.identity_fingerprint,
+            })
+            session.close("fingerprint mismatch")
+            return
+
+        first_seen = trusted is None
+        if first_seen:
+            settings.set_trusted_identity(node_id, session.peer_identity_b64)
+
         loser = None
         with self._lock:
             self._connecting.discard(node_id)
@@ -343,8 +391,14 @@ class PeerManager:
             "ip": session.addr[0],
             "tcp_port": session.peer_tcp_port,
             "fingerprint": session.fingerprint,
+            "identity_fingerprint": session.identity_fingerprint,
+            "first_seen": first_seen,
             "encrypted": True,
         })
+
+    def trust_peer(self, node_id, identity_b64) -> bool:
+        """用户确认后，把对方的新身份写进信任表；之后需重新 connect_peer。"""
+        return settings.set_trusted_identity(node_id, identity_b64)
 
     def _prefers(self, session: Session) -> bool:
         """冲突裁决：由 node_id 较小的一方拨出的会话胜出。"""

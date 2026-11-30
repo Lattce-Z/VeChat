@@ -6,7 +6,7 @@
 
 import time
 import tkinter as tk
-from tkinter import filedialog, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 STATE_TEXT = {
     "connected": "已连接",
@@ -26,6 +26,7 @@ class ChatApp:
         self._selected_node_id = None
         self._conversations = {}        # node_id -> [entry]
         self._unread = {}               # node_id -> 未读数
+        self._fingerprint_win = None
 
         self._build()
         for text in (notices or []):
@@ -97,8 +98,14 @@ class ChatApp:
 
         right = tk.Frame(outer)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.info_label = tk.Label(right, text="未选择联系人", anchor=tk.W)
-        self.info_label.pack(fill=tk.X)
+        header = tk.Frame(right)
+        header.pack(fill=tk.X)
+        self.info_label = tk.Label(header, text="未选择联系人", anchor=tk.W)
+        self.info_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.fingerprint_btn = ttk.Button(header, text="核对指纹",
+                                          command=self._show_fingerprint_dialog,
+                                          state=tk.DISABLED)
+        self.fingerprint_btn.pack(side=tk.RIGHT)
         self.chat_box = scrolledtext.ScrolledText(right, state=tk.DISABLED, wrap=tk.WORD)
         self.chat_box.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
 
@@ -161,14 +168,103 @@ class ChatApp:
         peer = self._by_id.get(self._selected_node_id)
         if peer is None:
             self.info_label.configure(text="未选择联系人：在左侧列表里选一个")
+            self.fingerprint_btn.configure(state=tk.DISABLED)
             return
         state = STATE_TEXT.get(peer.get("state"), peer.get("state", ""))
         parts = [peer["nickname"], state, f"{peer['ip']}:{peer['tcp_port']}"]
         if peer.get("encrypted"):
-            parts.append(f"已加密 指纹 {peer.get('fingerprint', '')}")
+            parts.append(f"已加密 会话指纹 {peer.get('fingerprint', '')}")
+            self.fingerprint_btn.configure(state=tk.NORMAL)
         else:
             parts.append("未加密")
+            self.fingerprint_btn.configure(state=tk.DISABLED)
         self.info_label.configure(text="  ·  ".join(parts))
+
+    # ---------- 指纹核对 ----------
+    def _show_fingerprint_dialog(self):
+        peer = self._selected_peer()
+        if peer is None or not peer.get("encrypted"):
+            self._set_status("当前没有已加密的会话")
+            return
+        if self._fingerprint_win is not None and self._fingerprint_win.winfo_exists():
+            self._fingerprint_win.lift()
+            self._fingerprint_win.focus_set()
+            return
+
+        fingerprint = peer.get("fingerprint", "")
+        identity_fp = peer.get("identity_fingerprint", "")
+        grouped = " ".join(fingerprint[i:i + 4] for i in range(0, len(fingerprint), 4))
+
+        win = tk.Toplevel(self.root)
+        self._fingerprint_win = win
+        win.title(f"指纹核对 - {peer['nickname']}")
+        win.transient(self.root)
+        win.resizable(False, False)
+
+        frame = tk.Frame(win, padx=16, pady=12)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(frame, text="会话指纹（双方应完全一致）", anchor=tk.W).pack(anchor=tk.W)
+        entry = tk.Entry(frame, width=26, justify=tk.CENTER, relief=tk.SUNKEN,
+                         state="readonly", readonlybackground="white",
+                         font=("Consolas", 14))
+        entry.pack(fill=tk.X, pady=(4, 6))
+        entry.configure(state=tk.NORMAL)
+        entry.delete(0, "end")
+        entry.insert(0, grouped or "—")
+        entry.configure(state="readonly")
+        ttk.Button(frame, text="复制会话指纹",
+                   command=lambda: self._copy_fingerprint(grouped)).pack(anchor=tk.W)
+
+        tk.Label(frame, text=f"对方身份指纹：{identity_fp or '—'}", anchor=tk.W).pack(
+            anchor=tk.W, pady=(10, 0))
+        ttk.Button(frame, text="复制身份指纹",
+                   command=lambda: self._copy_fingerprint(identity_fp)).pack(
+            anchor=tk.W, pady=(4, 0))
+
+        tk.Label(frame, fg="#555", justify=tk.LEFT,
+                 text=("请通过当面、电话等可信渠道与对方核对同一串字符。\n"
+                       "首次连接会自动记录对方身份指纹，之后发生变化会告警并拒绝连接。")).pack(
+            anchor=tk.W, pady=(10, 0))
+        ttk.Button(frame, text="关闭", command=win.destroy).pack(anchor=tk.E, pady=(10, 0))
+
+        win.update_idletasks()
+        x = self.root.winfo_rootx() + max((self.root.winfo_width() - win.winfo_width()) // 2, 0)
+        y = self.root.winfo_rooty() + max((self.root.winfo_height() - win.winfo_height()) // 3, 0)
+        win.geometry(f"+{x}+{y}")
+
+    def _copy_fingerprint(self, value):
+        if not value:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(value)
+        self._set_status("指纹已复制到剪贴板")
+
+    def _on_fingerprint_changed(self, event):
+        node_id = event.get("node_id")
+        old_fp = event.get("previous_fingerprint", "")
+        new_fp = event.get("current_fingerprint", "")
+        text = (f"安全警告：{event.get('nickname', '')} 的身份指纹变化 "
+                f"（{old_fp} → {new_fp}），已拒绝连接")
+        self._sys_message(node_id, text)
+        self._set_status(text)
+        answer = messagebox.askyesno(
+            "VeChat 安全警告",
+            f"与 {event.get('nickname', '')}（{event.get('ip')}:{event.get('tcp_port')}）"
+            f"握手时发现身份指纹与上次记录不一致：\n\n"
+            f"上次：{old_fp}\n本次：{new_fp}\n\n"
+            "对方可能重装程序换了身份，也可能是中间人攻击。\n"
+            "只有确认对方身份后才应信任新指纹。\n\n是否信任新指纹并重新连接？",
+            icon="warning", parent=self.root)
+        if answer:
+            identity = event.get("current_identity", "")
+            if (self.manager.trust_peer(node_id, identity)
+                    and self.manager.connect_peer(node_id)):
+                self._set_status("已信任新指纹，正在重新连接…")
+            else:
+                self._set_status("已信任新指纹，但暂时无法连接对方")
+        else:
+            self._set_status("已拒绝连接：身份指纹不一致")
 
     def _on_select(self, _event=None):
         sel = self.peer_list.curselection()
@@ -348,9 +444,12 @@ class ChatApp:
                 self._sys_message(node_id, text)
             self._set_status(text)
         elif kind == "connected":
+            note = "，首次记录对方身份指纹" if event.get("first_seen") else ""
             self._sys_message(node_id, f"已与 {event['nickname']} 建立加密会话，"
-                                       f"指纹 {event.get('fingerprint', '')}")
+                                       f"会话指纹 {event.get('fingerprint', '')}{note}")
             self._set_status(f"已连接 {event['nickname']}")
+        elif kind == "fingerprint_changed":
+            self._on_fingerprint_changed(event)
         elif kind == "connect_failed":
             text = f"连接 {event['ip']}:{event['tcp_port']} 失败：{event['error']}"
             if node_id:

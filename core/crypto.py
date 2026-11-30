@@ -1,10 +1,14 @@
-"""会话加密：X25519 临时密钥 ECDH + HKDF-SHA256 + AES-256-GCM。
+"""会话加密与身份认证。
 
-每次建链生成一对临时 X25519 密钥（不持久化），握手时与对方交换公钥，
-用 HKDF 派生两条方向密钥（发送/接收各一条），聊天与文件块都在 AES-GCM 里传输。
+- 会话密钥：每次建链生成临时 X25519 密钥对，ECDH + HKDF-SHA256 派生双向
+  AES-256-GCM 密钥（前向保密：历史会话密钥不会被长期身份密钥泄露）。
+- 身份认证：每个昵称持久保存一对 Ed25519 身份密钥；hello 里用身份私钥对
+  「node_id + 本次会话公钥」签名，对端验签通过才继续，防止公钥被中间人替换。
+- 指纹：会话指纹 = 双方身份公钥排序后哈希，双方相同且跨重连稳定；
+  身份指纹 = 对端身份公钥单独哈希，用于首次信任（TOFU）比对。
 
-安全边界：公钥本身没有身份认证，局域网里仍有 MITM 的可能；程序只提供
-指纹（sha256 前 16 位）供双方人工比对。AEAD 保证机密性与完整性，不防重放。
+安全边界：首次接触时仍无法自动确认对方身份（TOFU 的固有限制），需要人工
+核对指纹；身份文件被复制、昵称/身份被冒用等场景不在防护范围内。
 """
 
 import base64
@@ -13,8 +17,10 @@ import hashlib
 import json
 import os
 
-from cryptography.exceptions import InvalidTag  # noqa: F401  (由上层捕获)
+from cryptography.exceptions import InvalidSignature, InvalidTag  # noqa: F401
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey, Ed25519PublicKey)
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey, X25519PublicKey)
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -26,6 +32,7 @@ KEY_LEN = 32
 NONCE_LEN = 12
 HKDF_INFO = b"vechat/session/v1"
 AAD = b"VECHAT-ENC-V1"
+HELLO_SIGN_PREFIX = b"vechat/hello/v2|"
 
 
 class CryptoError(Exception):
@@ -118,7 +125,7 @@ def decrypt(key: bytes, env: dict) -> dict:
 
 
 def _raw_key(peer_pub) -> bytes:
-    if isinstance(peer_pub, X25519PublicKey):
+    if isinstance(peer_pub, (X25519PublicKey, Ed25519PublicKey)):
         return peer_pub.public_bytes_raw()
     if isinstance(peer_pub, (bytes, bytearray)):
         return bytes(peer_pub)
@@ -134,8 +141,70 @@ def fingerprint(peer_pub) -> str:
 
 
 def session_fingerprint(self_pub, peer_pub) -> str:
-    """整条会话的指纹：两把公钥排序后一起哈希，双方算出来一定相同。"""
+    """整条会话的指纹：两把身份公钥排序后一起哈希，双方算出来一定相同。"""
     keys = sorted([_raw_key(self_pub), _raw_key(peer_pub)])
     digest = hashlib.sha256(b"vechat-session-fingerprint:" + keys[0] + keys[1])
     return digest.hexdigest()[:16]
+
+
+# ---------- 长期身份（Ed25519） ----------
+
+def generate_identity_private() -> Ed25519PrivateKey:
+    return Ed25519PrivateKey.generate()
+
+
+def identity_public_b64(priv: Ed25519PrivateKey) -> str:
+    return base64.b64encode(priv.public_key().public_bytes_raw()).decode("ascii")
+
+
+def parse_identity_key(b64: str) -> Ed25519PublicKey:
+    """严格解析 base64 的 32 字节 Ed25519 公钥。"""
+    if not isinstance(b64, str) or not b64:
+        raise CryptoError("identity key missing")
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError, TypeError) as exc:
+        raise CryptoError("invalid base64 identity key") from exc
+    if len(raw) != 32:
+        raise CryptoError(f"identity key must be 32 bytes, got {len(raw)}")
+    try:
+        return Ed25519PublicKey.from_public_bytes(raw)
+    except ValueError as exc:
+        raise CryptoError(f"invalid identity key: {exc}") from exc
+
+
+def identity_fingerprint(peer_pub) -> str:
+    """对端身份公钥的指纹，用于首次信任与变更检测。"""
+    return fingerprint(peer_pub)
+
+
+def _hello_payload(node_id: str, session_pub_raw: bytes) -> bytes:
+    return HELLO_SIGN_PREFIX + node_id.encode("utf-8") + b"|" + session_pub_raw
+
+
+def sign_hello(identity_priv: Ed25519PrivateKey, node_id: str,
+               session_pub_raw: bytes) -> str:
+    """用身份私钥给「node_id + 本次会话公钥」签名。"""
+    if not isinstance(session_pub_raw, (bytes, bytearray)) or len(session_pub_raw) != 32:
+        raise CryptoError("session public key must be 32 bytes")
+    sig = identity_priv.sign(_hello_payload(str(node_id), bytes(session_pub_raw)))
+    return base64.b64encode(sig).decode("ascii")
+
+
+def verify_hello(identity_pub: Ed25519PublicKey, node_id: str,
+                 session_pub_raw: bytes, signature_b64: str) -> bool:
+    """验证 hello 签名：身份公钥确实持有者，且绑定了 node_id 与本次会话公钥。"""
+    if not isinstance(signature_b64, str) or not signature_b64:
+        return False
+    try:
+        sig = base64.b64decode(signature_b64, validate=True)
+    except (binascii.Error, ValueError, TypeError):
+        return False
+    if len(sig) != 64:
+        return False
+    try:
+        identity_pub.verify(sig, _hello_payload(str(node_id), bytes(session_pub_raw)))
+    except (InvalidSignature, ValueError):
+        return False
+    return True
 

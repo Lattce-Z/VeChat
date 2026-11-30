@@ -33,7 +33,8 @@ class SessionClosed(Exception):
 
 class Session:
     def __init__(self, conn, addr, self_node_id, self_nickname, self_tcp_port,
-                 is_dialer, on_ready=None, on_chat=None, on_file_begin=None,
+                 is_dialer, identity_priv, identity_pub_b64,
+                 on_ready=None, on_chat=None, on_file_begin=None,
                  on_file_progress=None, on_file_complete=None, on_closed=None):
         self.conn = conn
         self.addr = addr
@@ -41,6 +42,8 @@ class Session:
         self.self_nickname = self_nickname
         self.self_tcp_port = self_tcp_port
         self.is_dialer = is_dialer
+        self.identity_priv = identity_priv
+        self.identity_pub_b64 = identity_pub_b64
 
         self.on_ready = on_ready
         self.on_chat = on_chat
@@ -58,9 +61,12 @@ class Session:
         self.nickname = None
         self.peer_tcp_port = 0
         self.peer_public_key = None
+        self.peer_identity_pub = None
+        self.peer_identity_b64 = ""
         self.send_key = None
         self.recv_key = None
-        self.fingerprint = None
+        self.fingerprint = None          # 双方身份公钥算出的会话指纹（两端相同）
+        self.identity_fingerprint = ""   # 对端身份公钥指纹（用于 TOFU）
 
         self.send_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -131,9 +137,12 @@ class Session:
         with self.send_lock:
             if self._closed or self._hello_sent:
                 return False
+            session_pub_raw = self.private_key.public_key().public_bytes_raw()
+            signature = crypto.sign_hello(self.identity_priv, self.self_node_id,
+                                          session_pub_raw)
             data = protocol.encode(protocol.make_hello(
                 self.self_node_id, self.self_nickname, self.self_tcp_port,
-                self.public_key_b64))
+                self.public_key_b64, self.identity_pub_b64, signature))
             self._hello_sent = True
             try:
                 self.conn.sendall(data)
@@ -264,7 +273,14 @@ class Session:
         if not isinstance(tcp_port, int) or not 0 < tcp_port <= 65535:
             return False
         try:
+            peer_identity = crypto.parse_identity_key(env.get("identity_key"))
             peer_pub = crypto.parse_public_key(env.get("public_key"))
+        except crypto.CryptoError:
+            return False
+        if not crypto.verify_hello(peer_identity, node_id,
+                                   peer_pub.public_bytes_raw(), env.get("signature")):
+            return False
+        try:
             send_key, recv_key = crypto.derive_keys(
                 self.private_key, peer_pub, self.self_node_id, node_id)
         except crypto.CryptoError:
@@ -274,10 +290,13 @@ class Session:
         self.nickname = nickname
         self.peer_tcp_port = tcp_port
         self.peer_public_key = peer_pub
+        self.peer_identity_pub = peer_identity
+        self.peer_identity_b64 = env.get("identity_key")
         self.send_key = send_key
         self.recv_key = recv_key
-        self.fingerprint = crypto.session_fingerprint(
-            self.private_key.public_key(), peer_pub)
+        self.fingerprint = crypto.session_fingerprint(self.identity_pub_b64,
+                                                      self.peer_identity_b64)
+        self.identity_fingerprint = crypto.identity_fingerprint(peer_identity)
 
         # 被拨号方在这里补发自己的 hello；拨号方早已发过，直接跳过
         self.send_hello_if_needed()

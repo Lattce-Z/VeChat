@@ -5,11 +5,14 @@ from core import protocol
 
 class ProtocolTest(unittest.TestCase):
     def test_hello_roundtrip(self):
-        env = protocol.make_hello("abc123", "alice", 5000, "AA" * 32)
+        env = protocol.make_hello("abc123", "alice", 5000, "AA" * 32,
+                                  "BB" * 32, "CC" * 64)
         decoded = protocol.decode_line(protocol.encode(env))
         self.assertEqual(decoded, env)
         self.assertEqual(decoded["type"], "hello")
-        self.assertEqual(decoded["version"], 1)
+        self.assertEqual(decoded["version"], protocol.PROTOCOL_VERSION)
+        self.assertEqual(decoded["identity_key"], "BB" * 32)
+        self.assertEqual(decoded["signature"], "CC" * 64)
 
     def test_chinese_nickname_is_ascii_on_the_wire(self):
         env = protocol.make_hello("abc", "小明", 5000, "AA" * 32)

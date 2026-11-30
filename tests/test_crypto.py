@@ -73,12 +73,54 @@ class CryptoTest(unittest.TestCase):
         self.assertNotEqual(fp_a, fp_b)
 
     def test_session_fingerprint_matches_on_both_sides(self):
-        fp_ab = crypto.session_fingerprint(self.a_priv.public_key(),
-                                           self.b_priv.public_key())
-        fp_ba = crypto.session_fingerprint(self.b_priv.public_key(),
-                                           self.a_priv.public_key())
+        id_a = crypto.generate_identity_private()
+        id_b = crypto.generate_identity_private()
+        fp_ab = crypto.session_fingerprint(id_a.public_key(), id_b.public_key())
+        fp_ba = crypto.session_fingerprint(id_b.public_key(), id_a.public_key())
         self.assertEqual(fp_ab, fp_ba)
         self.assertEqual(len(fp_ab), 16)
+
+    def test_identity_fingerprint_is_stable(self):
+        id_a = crypto.generate_identity_private()
+        fp = crypto.identity_fingerprint(id_a.public_key())
+        fp2 = crypto.identity_fingerprint(crypto.identity_public_b64(id_a))
+        self.assertEqual(fp, fp2)
+        self.assertEqual(len(fp), 16)
+
+    def test_hello_signature_roundtrip(self):
+        id_a = crypto.generate_identity_private()
+        session_pub = crypto.generate_keypair().public_key().public_bytes_raw()
+        sig = crypto.sign_hello(id_a, "nodeA", session_pub)
+        self.assertTrue(crypto.verify_hello(id_a.public_key(), "nodeA", session_pub, sig))
+
+    def test_hello_signature_rejects_tampering(self):
+        id_a = crypto.generate_identity_private()
+        session_pub = crypto.generate_keypair().public_key().public_bytes_raw()
+        sig = crypto.sign_hello(id_a, "nodeA", session_pub)
+        other_pub = crypto.generate_keypair().public_key().public_bytes_raw()
+
+        self.assertFalse(crypto.verify_hello(id_a.public_key(), "nodeB", session_pub, sig))
+        self.assertFalse(crypto.verify_hello(id_a.public_key(), "nodeA", other_pub, sig))
+
+        other_identity = crypto.generate_identity_private()
+        self.assertFalse(crypto.verify_hello(other_identity.public_key(), "nodeA",
+                                             session_pub, sig))
+
+        raw = bytearray(base64.b64decode(sig, validate=True))
+        raw[0] ^= 0xFF
+        bad = base64.b64encode(bytes(raw)).decode()
+        self.assertFalse(crypto.verify_hello(id_a.public_key(), "nodeA", session_pub, bad))
+        self.assertFalse(crypto.verify_hello(id_a.public_key(), "nodeA", session_pub, ""))
+        self.assertFalse(crypto.verify_hello(id_a.public_key(), "nodeA", session_pub, "!!"))
+
+    def test_parse_identity_key(self):
+        id_a = crypto.generate_identity_private()
+        b64 = crypto.identity_public_b64(id_a)
+        self.assertEqual(crypto.parse_identity_key(b64).public_bytes_raw(),
+                         id_a.public_key().public_bytes_raw())
+        for value in ("", None, "!!!!", base64.b64encode(b"\x01" * 31).decode()):
+            with self.assertRaises(crypto.CryptoError, msg=repr(value)):
+                crypto.parse_identity_key(value)
 
     def test_low_order_shared_secret_rejected(self):
         with self.assertRaises(crypto.CryptoError):

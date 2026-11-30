@@ -62,6 +62,7 @@ def decode_line(line: bytes) -> dict:
 # ---------- 信封构造 ----------
 
 def make_hello(node_id: str, nickname: str, tcp_port: int, public_key_b64: str,
+               identity_key_b64: str = "", signature_b64: str = "",
                version: int = PROTOCOL_VERSION) -> dict:
     return {
         "type": ENVELOPE_HELLO,
@@ -69,7 +70,9 @@ def make_hello(node_id: str, nickname: str, tcp_port: int, public_key_b64: str,
         "node_id": node_id,
         "nickname": nickname,
         "tcp_port": int(tcp_port),
-        "public_key": public_key_b64,
+        "public_key": public_key_b64,        # 本次会话的临时 X25519 公钥
+        "identity_key": identity_key_b64,    # 长期 Ed25519 身份公钥
+        "signature": signature_b64,          # 身份私钥对 node_id + 会话公钥的签名
     }
 
 

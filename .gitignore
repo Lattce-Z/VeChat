@@ -20,6 +20,7 @@ dist/
 # ---- 运行时数据 ----
 received_files/
 settings.json
+identity.json          # 长期身份私钥，绝不能提交
 *.part
 *.log
 

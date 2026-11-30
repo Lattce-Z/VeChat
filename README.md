@@ -8,6 +8,8 @@
 
 - **自动发现**：UDP 广播发现同网段节点，只显示联系人，**不自动连接**；连不连由用户在列表里点“连接”。
 - **端到端加密**：每次建链生成临时 X25519 密钥对并交换公钥，HKDF-SHA256 派生双向 AES-256-GCM 密钥；聊天和文件块全部加密。
+- **持久身份 + 指纹核对**：每个昵称一份长期 Ed25519 身份密钥（`identity.json`），握手时签名绑定身份与本次会话公钥；会话指纹 = 双方身份公钥的哈希，双方一致且**重连、重启都不变**。顶部“核对指纹”可查看分组指纹并复制。
+- **TOFU 变更告警**：首次连接自动记录对方身份（`settings.json` 的 `trusted_fingerprints`）；之后同一 `node_id` 换身份会被拒绝并弹窗告警，确认后才信任并重连。
 - **多会话**：左侧联系人列表，每个联系人一个独立会话（各自历史、未读计数）；支持群发给所有已连接会话。
 - **文件传输**：无需共享文件夹，按 64 KiB 分块传输，接收端做 sha256 校验，自动保存到应用目录下的 `received_files/`，重名自动加序号。
 - **昵称持久化**：`settings.json` 记住上次昵称（应用目录，不可写时退回 `%APPDATA%/VeChat`）。
@@ -22,7 +24,8 @@ VeChat/
 ├── VeChat.spec             # PyInstaller 打包配置
 ├── core/
 │   ├── protocol.py         # 纯编解码：JSON 行信封（hello / enc）
-│   ├── crypto.py           # X25519 + HKDF + AES-GCM、指纹
+│   ├── crypto.py           # X25519 + HKDF + AES-GCM、Ed25519 身份签名、指纹
+│   ├── identity.py         # 长期身份：每个昵称一份 Ed25519 密钥 + 稳定 node_id
 │   ├── session.py          # 一条 TCP 连接的全部状态：握手、收发、文件
 │   ├── tcp_peer.py         # 纯传输：监听、accept、拨号（不含业务）
 │   ├── udp_discovery.py    # 无状态发现传感器
@@ -46,8 +49,9 @@ venv/Scripts/python.exe main.py
 启动后先填昵称，进入主界面：
 
 1. 约 3 秒内左侧“联系人”会出现同网段的其他 VeChat，状态“在线”或“离线”；
-2. **选中某人点“连接”** 才建立会话，双方状态变“已连接”，顶部显示同一个指纹；
-3. 输入框发给当前选中的联系人；勾选“群发”则发给所有已连接会话；
+2. **选中某人点“连接”** 才建立会话，双方状态变“已连接”，顶部显示**相同的会话指纹**；
+3. 点顶部“核对指纹”弹出分组指纹（如 `8F54 C92D 4E65 E0A8`）和对方身份指纹，可复制后通过电话/当面核对；
+4. 输入框发给当前选中的联系人；勾选“群发”则发给所有已连接会话；
 4. “发送文件”只对已连接联系人可用，接收方自动保存并提示路径。
 
 命令行参数（调试用，均可选）：
@@ -71,6 +75,7 @@ pip install --no-index --find-links wheels -r requirements.txt
 | 文件 | 位置 |
 |---|---|
 | `settings.json` | 应用目录（源码运行 = 项目根目录）；不可写时 `%APPDATA%/VeChat/settings.json` |
+| `identity.json` | 同 `settings.json` 所在目录；**长期身份私钥，不要外传，也不要提交到 Git** |
 | `received_files/` | 应用目录（打包后与 exe 同级） |
 | 发送中的半成品 | `received_files/xxx.part`，完成或失败后删除 |
 
@@ -81,8 +86,13 @@ pip install --no-index --find-links wheels -r requirements.txt
 握手前只接受明文 `hello`：
 
 ```json
-{"type":"hello","version":1,"node_id":"...","nickname":"小明","tcp_port":5000,"public_key":"<base64 32B X25519 公钥>"}
+{"type":"hello","version":2,"node_id":"...","nickname":"小明","tcp_port":5000,
+ "public_key":"<base64 32B X25519 会话公钥>",
+ "identity_key":"<base64 32B Ed25519 身份公钥>",
+ "signature":"<base64 Ed25519 签名>"}
 ```
+
+签名内容固定为 `"vechat/hello/v2|" + node_id + "|" + 会话公钥原始字节`，对端用 `identity_key` 验签：既证明确实持有该身份私钥，也把身份和本次会话公钥绑在一起，替换公钥会导致验签失败。
 
 握手后只接受密文外壳：
 
@@ -100,7 +110,7 @@ pip install --no-index --find-links wheels -r requirements.txt
 | `file_end` | `file_id`, `sha256` |
 | `file_abort` | `file_id`, `reason` |
 
-校验规则：版本不符、自连（`node_id` 等于自己的）、缺公钥、公钥长度不是 32 字节→ 关闭连接并报 `handshake_failed`；握手超时 5 秒（`HELLO_TIMEOUT`）；单行上限 256 KiB（`protocol.MAX_LINE`）。
+校验规则：版本不符、自连（`node_id` 等于自己的）、缺公钥/身份公钥、公钥长度不是 32 字节、签名缺失或验签失败 → 关闭连接并报 `handshake_failed`；握手超时 5 秒（`HELLO_TIMEOUT`）；单行上限 256 KiB（`protocol.MAX_LINE`）。
 
 ### 加密细节
 
@@ -109,7 +119,15 @@ pip install --no-index --find-links wheels -r requirements.txt
 3. `HKDF-SHA256(length=64, salt=排序后的双方 node_id, info=b"vechat/session/v1")`；
 4. 按 `node_id` 字典序分配方向：小的发 `okm[:32]`、收 `okm[32:]`，大的相反 —— 两个方向不用同一把 key，避免 nonce 复用；
 5. `AES-256-GCM`，`nonce` 每次随机 12 字节，AAD 固定 `VECHAT-ENC-V1`；
-6. 指纹 = 两把公钥排序拼接后 sha256 的前 16 个 hex 字符，**双方算出来相同**，供人工比对。
+6. **会话指纹** = 双方 Ed25519 **身份公钥**排序后一起 sha256，取前 16 个 hex 字符，双方算出来相同、重连/重启不变，供人工比对；
+7. **身份指纹** = 对端身份公钥单独 sha256 前 16 位，用于 TOFU 首次信任与变更检测。
+
+### 身份与 TOFU
+
+- `identity.json` 按昵称保存一份 Ed25519 私钥与稳定 `node_id`；删掉它等于换身份（会触发对方告警）。
+- 首次与某 `node_id` 握手成功时，把对方身份公钥写入 `settings.json` 的 `trusted_fingerprints`，事件带 `first_seen=true`。
+- 之后同一 `node_id` 的身份公钥不一致 → 发 `fingerprint_changed` 事件、关闭会话、不建立连接；UI 弹窗列出新旧指纹，确认后才 `trust_peer` 并重连。
+- 同一台机器开两个实例请用**不同昵称**：身份按昵称区分，同昵称会共享 `node_id`，双方会把对方当“自己”拒掉。
 
 ### 会话与重复连接
 
@@ -150,10 +168,11 @@ Tk 主线程 ── 每 100ms 轮询 manager.poll_events()
 
 ## 安全边界（务必阅读）
 
-- 公钥没有身份认证，局域网内仍存在 **MITM**：攻击者可以中间人替换公钥。
-  程序只提供指纹供双方**当面/电话/其他可信渠道**比对，不宣称身份认证。
+- **TOFU 不是证书体系**：首次接触时没有可信目录，仍可能被 MITM；只有在可信渠道核对过指纹之后，后续替换才会被发现。
+- 攻击者若使用**全新的 `node_id`** 冒充“新联系人”，TOFU 会把它当第一次见面并自动信任——这类冒充只能靠人工核对身份指纹识破。
+- 会话密钥是临时 X25519（前向保密），但**身份私钥落盘**：`identity.json` 泄露 = 可冒充你的身份；请勿提交、拷贝给他人。
 - AEAD 保证机密性与完整性，**不防重放**（重放窗口受 TCP 连接约束，后续可加序号 + AAD）。
-- `settings.json` 只存昵称，不存密钥。
+- `settings.json` 存昵称与已信任的对方身份公钥（`trusted_fingerprints`），不存自己的私钥。
 
 ## 打包
 
@@ -163,7 +182,7 @@ venv/Scripts/python.exe -m PyInstaller --noconfirm VeChat.spec
 
 - `upx=False`（见 `VeChat.spec`）：UPX 压缩可能破坏 `cryptography` 的 Rust DLL；
 - PyInstaller 6 通常能自动收集 `cryptography`；若运行时报 `ModuleNotFoundError: cryptography.hazmat.bindings._rust`，在 spec 的 `hiddenimports` 里加上该模块后重打包；
-- 打包后 `received_files/` 和 `settings.json` 在 exe 同级；若 exe 放在 Program Files 这类只读目录，配置自动回退到 `%APPDATA%/VeChat`。
+- 打包后 `received_files/`、`settings.json`、`identity.json` 在 exe 同级；若 exe 放在 Program Files 这类只读目录，配置和身份自动回退到 `%APPDATA%/VeChat`。
 
 ## 测试
 
@@ -171,7 +190,7 @@ venv/Scripts/python.exe -m PyInstaller --noconfirm VeChat.spec
 venv/Scripts/python.exe -m unittest discover -s tests -t . -v
 ```
 
-覆盖：settings 往返/损坏回退、协议编解码与非法报文、密钥派生/加解密/指纹/低阶点、文件名净化与重名、`.part` 清理。测试不 import tkinter。
+覆盖：settings 往返/损坏回退、已信任身份存取、协议编解码与非法报文、密钥派生/加解密/指纹/低阶点、Ed25519 签名与验签、身份文件持久化与损坏重建、文件名净化与重名、`.part` 清理。测试不 import tkinter。
 
 ## 故障排查
 
@@ -179,7 +198,8 @@ venv/Scripts/python.exe -m unittest discover -s tests -t . -v
 2. **UDP 端口被系统保留**：`netsh int ipv4 show excludedportrange protocol=udp`，命中就把 `config.DISCOVERY_PORT` 改到保留段之外；程序会顺延 `DISCOVERY_PORT_SPAN` 个端口，仅绑定一个收包，三个端口都会广播。
 3. **`PermissionError [WinError 10013]`**：端口被保留或被安全软件拦截；三个候选都不可用时降级为“手动连接模式”，左侧填对方 `IP:端口` 仍可用。
 4. **列表能看到对方但“连接”失败**：检查对方 TCP 入站是否被防火墙拦截（端口显示在窗口标题和联系人行上，运行时自动从 5000 顺延）。
-5. **指纹不一致**：会话被中间人替换或连到了错误进程，立即断开。
+5. **提示“身份指纹变化”**：对方重装/删了 `identity.json`，或有人中间人替换。确认是对方本人后再点“是”；不确定就断开，用可信渠道核对身份指纹。
+6. **同机双实例互相看不见/连不上**：两个实例用了同一昵称 → 共享 `node_id`，会被当自连拒绝；改用不同昵称。
 
 ## 与旧版的区别
 
