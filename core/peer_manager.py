@@ -1,201 +1,498 @@
-import queue
-import threading
+"""PeerManager：唯一的数据源与事件源。
 
-from config import (DISCOVERY_PORT, DISCOVERY_PORT_SPAN, TCP_PORT,
-                    BROADCAST_TARGETS, BROADCAST_PREFIX)
-from core import pretocol
+- 只维护一张节点表 `_peers`、一张会话表 `_sessions`；
+- 自动发现只负责「看到谁」，出站连接必须由用户触发，入站连接自动接受；
+- 所有网络/文件线程只往 `event_queue` 里塞 dict，UI 线程轮询消费。
+
+事件（全部 dict，`type` 字段区分）：
+    discovery_ready / discovery_failed / peer_found / peer_updated / peer_lost
+    connecting / connected / connect_failed / handshake_failed / disconnected
+    message / file_begin / file_progress / file_complete
+"""
+
+import queue
+import stat
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+from config import (BROADCAST_PREFIX, BROADCAST_TARGETS, DISCOVERY_PORT,
+                    DISCOVERY_PORT_SPAN, DISCOVERY_TIMEOUT, MAX_FILE_SIZE,
+                    TCP_PORT)
+from core import protocol
+from core.files import sanitize_filename
+from core.session import Session, SessionClosed
 from core.tcp_peer import TcpPeer
 from core.udp_discovery import UdpDiscovery
 
 
+@dataclass
+class PeerRecord:
+    node_id: str
+    nickname: str
+    ip: str
+    tcp_port: int
+    last_seen: float
+    online: bool = True
+
+    def as_dict(self) -> dict:
+        return {
+            "node_id": self.node_id,
+            "nickname": self.nickname,
+            "ip": self.ip,
+            "tcp_port": self.tcp_port,
+        }
+
+
 class PeerManager:
-    def __init__(self, port=None, nickname="user", discovery_port=DISCOVERY_PORT, auto_connect=True):
-        self.preferred_port = port if port else TCP_PORT   # 没指定就从 TCP_PORT 开始找空闲的
-        self.port = None                # start() 之后才是真实端口
+    def __init__(self, port=None, nickname="user", discovery_port=DISCOVERY_PORT):
+        self.preferred_port = port if port else TCP_PORT
+        self.port = None
         self.nickname = nickname
-        self.auto_connect = auto_connect
         self._discovery_port = discovery_port
+        self.node_id = uuid.uuid4().hex
 
-        self.msg_queue = queue.Queue()
         self.event_queue = queue.Queue()
-
-        self._lock = threading.Lock()
-        self._peers = {}          # node_id -> {ip, tcp_port, nickname}
-        self._node_conns = {}     # node_id -> conn，单发时按 node_id 找到那条 TCP
-        self._hello_sent = set()  # 已经在这条连接上发过身份行，避免两端来回重发
-        self._dialed = set()      # (ip, tcp_port)：已经主动拨过的地址，避免重复连接
+        self._lock = threading.RLock()
+        self._peers = {}        # node_id -> PeerRecord（唯一节点表）
+        self._sessions = {}     # node_id -> Session（唯一已握手会话）
+        self._live = set()      # 所有未关闭的 Session（含握手中、落败的）
+        self._connecting = set()    # 正在拨号的 node_id，防双击
+        self._pending = set()       # 正在拨号的 (ip, port)，防双击
+        self._dial_owners = {}      # (ip, port) -> 拨号发起时已知的 node_id（可能为空）
+        self._stop_event = threading.Event()
 
         self.tcp = None
         self.udp = None
 
+    # ---------- 生命周期 ----------
     def start(self):
-        # 顺序有讲究：TCP 先绑到端口才知道自己的真实端口，UDP 广播才带得出去
-        self.tcp = TcpPeer(
-            self.preferred_port,
-            on_message=self._on_message,
-            on_hello=self._on_hello,
-            on_close=self._on_conn_closed,
-        )
+        # TCP 先绑端口，UDP 广播才带得出真实端口
+        self.tcp = TcpPeer(self.preferred_port, on_accept=self._on_accept)
         self.tcp.start_listen()
         self.port = self.tcp.port
 
         self.udp = UdpDiscovery(
             tcp_port=self.port,
             nickname=self.nickname,
-            on_peer_found=self._on_peer_found,
-            on_peer_lost=self._on_peer_lost,
+            node_id=self.node_id,
+            on_peer_seen=self._on_peer_seen,
             discovery_port=self._discovery_port,
             extra_targets=BROADCAST_TARGETS,
             subnet_prefix=BROADCAST_PREFIX,
             port_span=DISCOVERY_PORT_SPAN,
         )
-        self.tcp.set_hello(pretocol.encode_hello(self.udp.node_id, self.nickname, self.port))
         try:
             self.udp.start()
-            self.event_queue.put(("discovery_ready", self.udp.listen_port))
-        except OSError as e:
-            # 发现端口全被系统保留或安全软件拦死：不崩，退化成手动连接模式
+        except OSError as exc:
+            # 发现端口全被保留/拦截：不崩，退化成手动连接模式
             self.udp = None
-            self.event_queue.put(("discovery_failed", str(e)))
+            self._emit({"type": "discovery_failed", "error": str(exc)})
+        else:
+            self._emit({"type": "discovery_ready", "port": self.udp.listen_port})
+
+        threading.Thread(target=self._housekeeping, daemon=True).start()
         return self.port
 
     def stop(self):
+        self._stop_event.set()
         if self.udp:
             self.udp.stop()
+        with self._lock:
+            sessions = list(self._live)
+        for session in sessions:
+            session.close("shutdown")
         if self.tcp:
-            self.tcp.close_all()
+            self.tcp.close()
 
-    def peer_list(self):
-        """在线节点快照，供界面刷新用户列表。"""
+    # ---------- 查询 ----------
+    def poll_events(self) -> list:
+        events = []
+        while True:
+            try:
+                events.append(self.event_queue.get_nowait())
+            except queue.Empty:
+                return events
+
+    def peer_list(self) -> list:
         with self._lock:
-            return [dict(p) for p in self._peers.values()]
+            ids = set(self._peers) | set(self._sessions)
+            result = []
+            for node_id in ids:
+                rec = self._peers.get(node_id)
+                session = self._sessions.get(node_id)
+                connected = session is not None and session.ready
+                if connected:
+                    nickname = session.nickname or node_id[:6]
+                    ip = session.addr[0]
+                    tcp_port = session.peer_tcp_port
+                elif rec is not None:
+                    nickname, ip, tcp_port = rec.nickname, rec.ip, rec.tcp_port
+                else:
+                    continue
 
-    # ---------- 发现 / 掉线 ----------
-    def _on_peer_found(self, ip, nickname, tcp_port, node_id):
-        with self._lock:
-            self._peers[node_id] = {
-                "node_id": node_id,
-                "ip": ip,
-                "tcp_port": tcp_port,
-                "nickname": nickname,
-            }
-        self.event_queue.put(("peer_found", ip, nickname, tcp_port, node_id))
-        if self.auto_connect:
-            self._maybe_connect(ip, tcp_port, node_id)
+                connecting = (node_id in self._connecting or
+                              (session is not None and not connected) or
+                              (rec is not None and (rec.ip, rec.tcp_port) in self._pending))
+                if connected:
+                    state = "connected"
+                elif connecting:
+                    state = "connecting"
+                elif rec is not None and rec.online:
+                    state = "online"
+                else:
+                    state = "offline"
 
-    def _on_peer_lost(self, ip, nickname, tcp_port, node_id):
-        with self._lock:
-            self._peers.pop(node_id, None)
-            self._node_conns.pop(node_id, None)
-            self._dialed.discard((ip, tcp_port))   # 允许对端重新上线后再次建链
-        self.event_queue.put(("peer_lost", ip, nickname, tcp_port, node_id))
-
-    # ---------- 建链 ----------
-    def _maybe_connect(self, ip, tcp_port, node_id):
-        """
-        自动建链。两端都在广播，如果双方都主动连就会产生两条 TCP 连接、
-        同一条消息收两遍，所以用 node_id 字典序决定谁拨号。
-        """
-        if self.udp is None:
-            return
-        if self.udp.node_id >= node_id:
-            return
-        if self.tcp.is_connected(ip, tcp_port):
-            return
-        with self._lock:
-            key = (ip, tcp_port)
-            if key in self._dialed:
-                return
-            self._dialed.add(key)
-        threading.Thread(target=self._dial_worker, args=(ip, tcp_port, node_id),
-                         daemon=True).start()
-
-    def _dial_worker(self, ip, tcp_port, node_id):
-        try:
-            conn = self.tcp.connect_to(ip, tcp_port)
-            with self._lock:
-                self._node_conns[node_id] = conn
-                self._hello_sent.add(conn)     # connect_to 里已经发过身份行
-            self.event_queue.put(("connected", ip, tcp_port, node_id))
-        except OSError as e:
-            with self._lock:
-                self._dialed.discard((ip, tcp_port))
-            self.event_queue.put(("connect_failed", ip, tcp_port, str(e)))
-
-    def _on_hello(self, conn, info, addr):
-        """对端拨进来时会先发身份行，用它把 node_id 绑到这条连接。"""
-        node_id = info.get("node_id")
-        if not node_id:
-            return
-        with self._lock:
-            need_reply = conn not in self._hello_sent
-            if need_reply:
-                self._hello_sent.add(conn)
-            self._node_conns[node_id] = conn
-            if node_id not in self._peers:
-                self._peers[node_id] = {
+                fingerprint = session.fingerprint if connected else ""
+                result.append({
                     "node_id": node_id,
-                    "ip": addr[0],
-                    "tcp_port": int(info.get("tcp_port") or 0),
-                    "nickname": str(info.get("nickname", "unknown")),
-                }
-        if need_reply:
-            # 被拨号的一方补发自己的身份行，否则主动拨号的那端不知道对面是谁
-            self.tcp.send_hello(conn)
+                    "nickname": nickname,
+                    "ip": ip,
+                    "tcp_port": tcp_port,
+                    "online": bool((rec is not None and rec.online) or connected),
+                    "state": state,
+                    "encrypted": bool(fingerprint),
+                    "fingerprint": fingerprint or "",
+                })
+            return result
 
-    def _on_conn_closed(self, conn):
+    # ---------- 发现 ----------
+    def _on_peer_seen(self, node_id, ip, nickname, tcp_port):
+        events = []
         with self._lock:
-            self._hello_sent.discard(conn)
-            for node_id, c in list(self._node_conns.items()):
-                if c is conn:
-                    del self._node_conns[node_id]
+            rec = self._peers.get(node_id)
+            if rec is None:
+                rec = PeerRecord(node_id=node_id, nickname=nickname, ip=ip,
+                                 tcp_port=tcp_port, last_seen=time.time(), online=True)
+                self._peers[node_id] = rec
+                ev = {"type": "peer_found"}
+                ev.update(rec.as_dict())
+                events.append(ev)
+            else:
+                changed = (rec.nickname, rec.ip, rec.tcp_port) != (nickname, ip, tcp_port)
+                was_offline = not rec.online
+                rec.nickname = nickname
+                rec.ip = ip
+                rec.tcp_port = tcp_port
+                rec.last_seen = time.time()
+                if changed or was_offline:
+                    rec.online = True
+                    ev = {"type": "peer_updated"}
+                    ev.update(rec.as_dict())
+                    events.append(ev)
+        for ev in events:
+            self._emit(ev)
 
-    # ---------- 收发 ----------
-    def _on_message(self, addr, text):
-        self.msg_queue.put(f"{addr[0]}: {text}")
+    def _housekeeping(self):
+        while not self._stop_event.wait(2.0):
+            now = time.time()
+            lost = []
+            with self._lock:
+                for node_id, rec in self._peers.items():
+                    if not rec.online:
+                        continue
+                    session = self._sessions.get(node_id)
+                    if session is not None and session.ready:
+                        continue      # 有活跃会话的节点不判离线
+                    if now - rec.last_seen > DISCOVERY_TIMEOUT:
+                        rec.online = False
+                        lost.append(rec.as_dict())
+            for data in lost:
+                ev = {"type": "peer_lost"}
+                ev.update(data)
+                self._emit(ev)
 
-    def connect(self, host, port):
-        """手动连接：界面里填 IP/端口时使用。"""
-        return self.tcp.connect_to(host, port)
-
-    def send(self, text: str, target_node_id: str = None):
-        """
-        target_node_id 为 None 时群发（发给所有已连接节点），
-        否则只发给指定节点。返回成功送达的连接数。
-        """
-        msg = f"{self.nickname}: {text}"
-        if target_node_id is None:
-            return self.tcp.broadcast(msg)
-        conn = self._conn_for_node(target_node_id)
-        if conn is None:
-            return 0
-        return 1 if self.tcp.send_to(conn, msg) else 0
-
-    def _conn_for_node(self, node_id):
+    # ---------- 连接 ----------
+    def connect(self, host, port) -> bool:
+        """手动连接：在 UI 里填 IP/端口。异步执行，不阻塞 Tk 线程。"""
+        host = (host or "").strip()
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return False
+        if not host or not 0 < port <= 65535:
+            return False
+        key = (host, port)
         with self._lock:
-            conn = self._node_conns.get(node_id)
-            peer = self._peers.get(node_id)
-        if conn is not None:
-            return conn
-        if peer is None:
-            return None
-        # 兜底：还没有握手记录时，按 IP 找同类连接
-        for c, addr in self.tcp.conns().items():
-            if addr[0] == peer["ip"]:
-                return c
-        return None
+            if key in self._pending:
+                return False
+            self._pending.add(key)
+        self._emit({"type": "connecting", "node_id": "", "nickname": "",
+                    "ip": host, "tcp_port": port})
+        threading.Thread(target=self._dial_worker, args=(host, port, None),
+                         daemon=True).start()
+        return True
 
-    def connected_count(self):
-        return len(self.tcp.connections())
+    def connect_peer(self, node_id) -> bool:
+        with self._lock:
+            rec = self._peers.get(node_id)
+            if rec is None or node_id in self._connecting:
+                return False
+            session = self._sessions.get(node_id)
+            if session is not None and session.ready:
+                return False
+            host, port = rec.ip, rec.tcp_port
+            if (host, port) in self._pending:
+                return False
+            self._connecting.add(node_id)
+            self._pending.add((host, port))
+            self._dial_owners[(host, port)] = node_id
+        self._emit({"type": "connecting", "node_id": node_id,
+                    "nickname": rec.nickname, "ip": host, "tcp_port": port})
+        threading.Thread(target=self._dial_worker, args=(host, port, node_id),
+                         daemon=True).start()
+        return True
 
-    def poll(self):
-        msg = []
-        while not self.msg_queue.empty():
-            msg.append(self.msg_queue.get())
-        return msg
+    def disconnect(self, node_id) -> bool:
+        with self._lock:
+            session = self._sessions.get(node_id)
+        if session is None:
+            return False
+        threading.Thread(target=session.close, args=("user disconnected",),
+                         daemon=True).start()
+        return True
 
-    def poll_events(self):
-        event = []
-        while not self.event_queue.empty():
-            event.append(self.event_queue.get())
-        return event
+    def _dial_worker(self, host, port, node_id_hint):
+        try:
+            conn = self.tcp.connect_to(host, port, timeout=3)
+        except OSError as exc:
+            with self._lock:
+                self._pending.discard((host, port))
+                self._dial_owners.pop((host, port), None)
+                if node_id_hint:
+                    self._connecting.discard(node_id_hint)
+            self._emit({"type": "connect_failed", "node_id": node_id_hint or "",
+                        "ip": host, "tcp_port": port, "error": str(exc)})
+            return
+
+        session = self._new_session(conn, (host, port), is_dialer=True)
+        if session is None:
+            return
+        self._emit({"type": "connecting", "node_id": node_id_hint or "",
+                    "nickname": "", "ip": host, "tcp_port": port})
+        session.start()
+
+    def _new_session(self, conn, addr, is_dialer) -> Session:
+        session = Session(
+            conn, addr,
+            self_node_id=self.node_id,
+            self_nickname=self.nickname,
+            self_tcp_port=self.port,
+            is_dialer=is_dialer,
+            on_ready=self._on_session_ready,
+            on_chat=self._on_session_chat,
+            on_file_begin=self._on_file_begin,
+            on_file_progress=self._on_file_progress,
+            on_file_complete=self._on_file_complete,
+            on_closed=self._on_session_closed,
+        )
+        with self._lock:
+            self._live.add(session)
+        return session
+
+    def _on_accept(self, conn, addr):
+        self._new_session(conn, addr, is_dialer=False).start()
+
+    # ---------- 会话回调（网络线程，只许塞事件） ----------
+    def _on_session_ready(self, session):
+        node_id = session.node_id
+        loser = None
+        with self._lock:
+            self._connecting.discard(node_id)
+            owner = self._dial_owners.pop((session.addr[0], session.addr[1]), None)
+            if owner:
+                self._connecting.discard(owner)
+            self._pending = {p for p in self._pending
+                             if not (p[0] == session.addr[0]
+                                     and p[1] in (session.addr[1], session.peer_tcp_port))}
+
+            existing = self._sessions.get(node_id)
+            if existing is not None and existing is not session:
+                # 同一 node_id 出现第二条 ready 会话：保留「node_id 较小一方拨出」的那条
+                if self._prefers(session):
+                    self._sessions[node_id] = session
+                    loser = existing
+                else:
+                    loser = session
+            else:
+                self._sessions[node_id] = session
+
+            rec = self._peers.get(node_id)
+            if rec is None:
+                rec = PeerRecord(node_id=node_id, nickname=session.nickname,
+                                 ip=session.addr[0], tcp_port=session.peer_tcp_port,
+                                 last_seen=time.time(), online=True)
+                self._peers[node_id] = rec
+            else:
+                rec.nickname = session.nickname
+                rec.ip = session.addr[0]
+                rec.tcp_port = session.peer_tcp_port
+                rec.last_seen = time.time()
+                rec.online = True
+
+        if loser is not None:
+            loser.close("duplicate connection")
+        if loser is session:
+            return      # 自己落败，不报 connected
+        self._emit({
+            "type": "connected",
+            "node_id": node_id,
+            "nickname": session.nickname,
+            "ip": session.addr[0],
+            "tcp_port": session.peer_tcp_port,
+            "fingerprint": session.fingerprint,
+            "encrypted": True,
+        })
+
+    def _prefers(self, session: Session) -> bool:
+        """冲突裁决：由 node_id 较小的一方拨出的会话胜出。"""
+        return session.is_dialer == (self.node_id < session.node_id)
+
+    def _on_session_chat(self, session, text, ts):
+        self._emit({
+            "type": "message",
+            "direction": "in",
+            "node_id": session.node_id,
+            "nickname": session.nickname,
+            "text": text,
+            "ts": ts,
+            "broadcast": False,
+        })
+
+    def _on_file_begin(self, session, file_id, name, size):
+        self._emit({
+            "type": "file_begin",
+            "direction": "in",
+            "node_id": session.node_id,
+            "nickname": session.nickname,
+            "file_id": file_id,
+            "filename": name,
+            "size": size,
+        })
+
+    def _on_file_progress(self, session, file_id, name, received, size):
+        self._emit({
+            "type": "file_progress",
+            "direction": "in",
+            "node_id": session.node_id,
+            "file_id": file_id,
+            "filename": name,
+            "received": received,
+            "size": size,
+        })
+
+    def _on_file_complete(self, session, file_id, name, path, ok, error):
+        self._emit({
+            "type": "file_complete",
+            "direction": "in",
+            "node_id": session.node_id,
+            "file_id": file_id,
+            "filename": name,
+            "path": path,
+            "ok": ok,
+            "error": error,
+        })
+
+    def _on_session_closed(self, session, reason):
+        events = []
+        with self._lock:
+            self._live.discard(session)
+            if session.node_id:
+                self._connecting.discard(session.node_id)
+            owner = self._dial_owners.pop((session.addr[0], session.addr[1]), None)
+            if owner:
+                self._connecting.discard(owner)
+            self._pending.discard((session.addr[0], session.addr[1]))
+
+            node_id = session.node_id
+            handshake_done = node_id is not None and session.fingerprint is not None
+
+            if handshake_done and self._sessions.get(node_id) is session:
+                del self._sessions[node_id]
+                events.append({"type": "disconnected", "node_id": node_id,
+                               "nickname": session.nickname, "reason": reason})
+            elif not handshake_done:
+                events.append({"type": "handshake_failed", "node_id": node_id or "",
+                               "nickname": session.nickname or "",
+                               "ip": session.addr[0], "tcp_port": session.addr[1],
+                               "reason": reason})
+            # 握手成功但不是注册会话（冲突落败）→ 安静关闭，不报 disconnected
+
+        for ev in events:
+            self._emit(ev)
+
+    # ---------- 发送 ----------
+    def send(self, text, node_id=None) -> list:
+        text = str(text)
+        ts = time.time()
+        delivered = []
+
+        if node_id is not None:
+            with self._lock:
+                session = self._sessions.get(node_id)
+            if session is None or not session.ready:
+                return []
+            if session.send_encrypted(protocol.make_chat(text, ts)):
+                delivered.append(node_id)
+                self._emit({"type": "message", "direction": "out",
+                            "node_id": node_id, "nickname": session.nickname,
+                            "text": text, "ts": ts, "broadcast": False})
+            return delivered
+
+        with self._lock:
+            targets = [(nid, s) for nid, s in self._sessions.items() if s.ready]
+        for nid, session in targets:
+            if session.send_encrypted(protocol.make_chat(text, ts)):
+                delivered.append(nid)
+                self._emit({"type": "message", "direction": "out",
+                            "node_id": nid, "nickname": session.nickname,
+                            "text": text, "ts": ts, "broadcast": True})
+        return delivered
+
+    def send_file(self, path, node_id) -> bool:
+        path = Path(path)
+        try:
+            st = path.stat()
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_SIZE:
+            return False
+        with self._lock:
+            session = self._sessions.get(node_id)
+        if session is None or not session.ready:
+            return False
+        threading.Thread(target=self._send_file_worker,
+                         args=(session, path, node_id), daemon=True).start()
+        return True
+
+    def _send_file_worker(self, session: Session, path: Path, node_id):
+        name = sanitize_filename(path.name)
+        size = path.stat().st_size
+        self._emit({"type": "file_begin", "direction": "out", "node_id": node_id,
+                    "filename": name, "file_id": "", "size": size})
+
+        def progress(file_id, filename, sent, total):
+            self._emit({"type": "file_progress", "direction": "out",
+                        "node_id": node_id, "file_id": file_id,
+                        "filename": filename, "received": sent, "size": total})
+
+        try:
+            file_id, filename, total = session.send_file(path, progress)
+        except (SessionClosed, OSError) as exc:
+            self._emit({"type": "file_complete", "direction": "out",
+                        "node_id": node_id, "file_id": "", "filename": name,
+                        "path": str(path), "ok": False, "error": str(exc)})
+            return
+
+        self._emit({"type": "file_progress", "direction": "out", "node_id": node_id,
+                    "file_id": file_id, "filename": filename,
+                    "received": total, "size": total})
+        self._emit({"type": "file_complete", "direction": "out", "node_id": node_id,
+                    "file_id": file_id, "filename": filename,
+                    "path": str(path), "ok": True, "error": ""})
+
+    # ---------- 内部 ----------
+    def _emit(self, event: dict):
+        self.event_queue.put(event)
