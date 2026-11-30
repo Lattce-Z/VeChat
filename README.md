@@ -1,254 +1,189 @@
-# **README**
+# VeChat
 
-下面给你一套**作业规模刚好、又能体现分层设计**的文件架构。原则是：核心逻辑和界面分离，协议单独抽出来，后续加 UDP 发现或加密时不用改主流程。
+局域网加密聊天 + 文件传输，纯 Python 标准库 + `cryptography`，界面用 tkinter。
 
-## 一、推荐目录结构
+分四层：协议（JSON 行）→ 传输（TCP/UDP）→ 会话（握手/加密/文件）→ 界面，全部通过队列解耦。
+
+## 功能
+
+- **自动发现**：UDP 广播发现同网段节点，只显示联系人，**不自动连接**；连不连由用户在列表里点“连接”。
+- **端到端加密**：每次建链生成临时 X25519 密钥对并交换公钥，HKDF-SHA256 派生双向 AES-256-GCM 密钥；聊天和文件块全部加密。
+- **多会话**：左侧联系人列表，每个联系人一个独立会话（各自历史、未读计数）；支持群发给所有已连接会话。
+- **文件传输**：无需共享文件夹，按 64 KiB 分块传输，接收端做 sha256 校验，自动保存到应用目录下的 `received_files/`，重名自动加序号。
+- **昵称持久化**：`settings.json` 记住上次昵称（应用目录，不可写时退回 `%APPDATA%/VeChat`）。
+
+## 目录结构
 
 ```
-p2p_chat/
-├── main.py                  # 程序入口：解析参数、启动 GUI
-├── config.py                # 常量配置：端口、编码、缓冲区大小
+VeChat/
+├── main.py                 # 入口：解析参数、装配 UI 与 PeerManager
+├── config.py               # 常量 + app_dir()
+├── requirements.txt        # cryptography>=42
+├── VeChat.spec             # PyInstaller 打包配置
 ├── core/
-│   ├── __init__.py
-│   ├── protocol.py          # 消息编解码（换行符 / 长度前缀）
-│   ├── tcp_peer.py          # TCP 监听 + 连接 + 收发线程
-│   ├── udp_discovery.py     # UDP 广播发现（可选加分）
-│   └── peer_manager.py      # 管理所有对等节点、消息队列
+│   ├── protocol.py         # 纯编解码：JSON 行信封（hello / enc）
+│   ├── crypto.py           # X25519 + HKDF + AES-GCM、指纹
+│   ├── session.py          # 一条 TCP 连接的全部状态：握手、收发、文件
+│   ├── tcp_peer.py         # 纯传输：监听、accept、拨号（不含业务）
+│   ├── udp_discovery.py    # 无状态发现传感器
+│   ├── peer_manager.py     # 唯一节点表 + 唯一会话表 + 事件队列
+│   ├── files.py            # 文件名净化、重名避让、.part 文件
+│   └── settings.py         # settings.json 读写（原子写、失败降级）
 ├── ui/
-│   ├── __init__.py
-│   ├── setup.py             # 启动前的昵称小窗口
-│   └── app.py               # tkinter 界面，轮询 queue 更新
-└── README.md                # 运行说明、演示步骤
+│   ├── app.py              # 主界面：联系人 / 会话 / 手动连接 / 文件
+│   └── setup.py            # 启动前的昵称窗口
+└── tests/                  # 单元测试（不依赖 tkinter）
 ```
 
-如果老师要求“结构清晰”，这套已经够了；如果只想快速交作业，可以退化成 `main.py + chat.py + ui.py` 三个文件，职责划分不变。
-
-## 二、每个文件的职责
-
-### `config.py`
-集中放常量，避免到处写魔法数字。
-
-```python
-TCP_PORT = 5000
-DISCOVERY_PORT = 5100
-ENCODING = "utf-8"
-RECV_BUFFER = 4096
-NICKNAME = "user"
-
-BROADCAST_TARGETS = []      # 额外广播地址，例如 ["192.168.1.255"]
-BROADCAST_PREFIX = 24       # 网卡定向广播的掩码前缀，/16 网段改成 16
-```
-
-### `core/protocol.py`
-只负责“消息 ↔ 字节”的转换，不碰 socket。这是最容易被老师问“为什么单独抽出来”的地方，答：**协议和传输解耦，换 TCP/UDP 不影响编解码**。
-
-```python
-# 方案 1：换行符分隔（作业推荐，简单）
-def encode(msg: str) -> bytes:
-    return (msg + "\n").encode("utf-8")
-
-def decode_line(line: str) -> str:
-    return line.rstrip("\n")
-```
-
-如果用长度前缀 JSON，就在这里放 `send_msg` / `recv_msg` / `recv_exact`，`tcp_peer.py` 只调用不关心细节。
-
-### `core/tcp_peer.py`
-封装一个 TCP 节点，核心是“监听线程 + 每个连接的接收线程”。
-
-```python
-class TcpPeer:
-    def __init__(self, port, on_message, on_peer_change):
-        ...
-    def start_listen(self):        # 启动 accept 线程
-    def connect_to(self, host, port):  # 主动连接，返回 conn
-    def send_to(self, conn, msg):  # 调 protocol.encode + sendall
-    def _recv_loop(self, conn):    # 每个连接一个线程，收到消息调 on_message
-    def close_all(self):
-```
-
-关键设计：**不直接操作 GUI**，收到消息只回调 `on_message(addr, text)`，由上层塞进队列。
-
-### `core/udp_discovery.py`（可选）
-只做局域网发现，不传聊天消息。
-
-```python
-class UdpDiscovery:
-    def __init__(self, tcp_port, nickname, on_peer_found):
-        ...
-    def start(self):       # 绑定 UDP 端口 + 启动接收线程
-    def broadcast(self):   # 往 255.255.255.255 发自己的昵称和 TCP 端口
-    def stop(self):
-```
-
-发现到的节点通过 `on_peer_found(ip, nickname, tcp_port)` 回调给上层。
-
-### `core/peer_manager.py`
-**整个项目的“大脑”**，把 TCP、UDP、消息队列粘起来，GUI 只跟它打交道。
-
-```python
-class PeerManager:
-    def __init__(self):
-        self.msg_queue = queue.Queue()      # 给 GUI 消费
-        self.peers = {}                     # addr -> conn
-        self.tcp = TcpPeer(...)
-        self.udp = UdpDiscovery(...)        # 可选
-    def start(self):
-    def connect(self, host, port):
-    def send(self, text):                   # 发给所有已连接节点
-    def poll_messages(self):                # GUI 定时调用，返回列表
-```
-
-这样 `ui/app.py` 完全不知道 socket 的存在，只调 `manager.send()` 和 `manager.poll_messages()`。
-
-### `ui/app.py`
-纯界面层：布局、按钮事件、定时轮询队列。
-
-```python
-class ChatApp:
-    def __init__(self, manager: PeerManager):
-        self.manager = manager
-        self._build_ui()
-        self._poll()          # self.root.after(100, self._poll)
-    def _build_ui(self):      # 聊天框、输入框、发送按钮、连接栏
-    def _on_send(self):       # 取输入框 -> manager.send -> 清空
-    def _poll(self):          # 从 manager.poll_messages 取消息显示
-```
-
-**tkinter 只在主线程碰**，这是作业里最容易出错的地方。
-
-### `main.py`
-只做装配，不写业务逻辑。
-
-```python
-from config import TCP_PORT, NICKNAME
-from core.peer_manager import PeerManager
-from ui.app import ChatApp
-import tkinter as tk
-
-def main():
-    manager = PeerManager(port=TCP_PORT, nickname=NICKNAME)
-    manager.start()
-    root = tk.Tk()
-    app = ChatApp(root, manager)
-    root.mainloop()
-
-if __name__ == "__main__":
-    main()
-```
-
-## 三、线程与数据流
-
-```
-GUI 主线程
-   │ 用户点发送
-   ▼
-PeerManager.send() ──► TcpPeer.send_to() ──► socket.sendall
-                                               
-接收方向：
-socket.recv (接收线程)
-   │ protocol.decode
-   ▼
-on_message 回调
-   ▼
-PeerManager.msg_queue.put()
-   ▲
-   │ root.after(100) 轮询
-GUI 主线程取出并显示
-```
-
-记住三条规则：
-1. **只有接收线程碰 socket.recv**；
-2. **只有 GUI 主线程碰 tkinter**；
-3. **两者之间只通过 `queue.Queue` 通信**。
-
-## 四、启动与演示
+## 快速开始
 
 ```bash
-python main.py
+python -m venv venv
+venv/Scripts/python.exe -m pip install -r requirements.txt
+venv/Scripts/python.exe main.py
 ```
 
-启动后先弹一个小窗口填昵称，点“开始聊天”才进主界面；端口完全不用传，后台自己找（从 `TCP_PORT=5000` 往后扫第一个空闲的，被占用就顺延到 5001、5002……）。真实端口显示在主窗口标题栏 `VeChat - 昵称 (端口 xxxx)` 上，发现阶段也会带着这个端口广播出去，所以对端不需要知道你占了哪个端口。
+启动后先填昵称，进入主界面：
 
-命令行参数都成了可选覆盖项，只在调试时用：
+1. 约 3 秒内左侧“联系人”会出现同网段的其他 VeChat，状态“在线”或“离线”；
+2. **选中某人点“连接”** 才建立会话，双方状态变“已连接”，顶部显示同一个指纹；
+3. 输入框发给当前选中的联系人；勾选“群发”则发给所有已连接会话；
+4. “发送文件”只对已连接联系人可用，接收方自动保存并提示路径。
+
+命令行参数（调试用，均可选）：
 
 ```bash
-python main.py --nick alice      # 预设昵称窗口里的默认值
-python main.py --port 5000       # 强制从这个端口开始试
+venv/Scripts/python.exe main.py --nick alice   # 预设昵称（覆盖 settings.json）
+venv/Scripts/python.exe main.py --port 5000    # 从这个 TCP 端口开始试
 ```
 
-两台机器各自 `python main.py` 填个昵称就行，3 秒内右侧列表自动出现对方；本机演示开两个终端也一样，第二个实例的端口会自动顺延，不会抢 5000。
-
-## 五、建议的实现顺序
-
-1. `config.py` + `protocol.py`，写个 `python -c` 小测试验证编解码；
-2. `tcp_peer.py`，先用命令行 echo 跑通监听和连接；
-3. `peer_manager.py`，把回调接到 `queue`；
-4. `ui/app.py`，套上 tkinter，本机双实例互发；
-5. `main.py` 装配，两台机器联调；
-6. 最后加 `udp_discovery.py`，做自动发现加分。
-
-## 六、可选加分模块（不影响主架构）
-
-| 功能 | 放哪 | 说明 |
-|---|---|---|
-| 昵称/时间戳 | `protocol.py` | 消息体改成 JSON |
-| 对称加密 | `core/crypto.py` | `Fernet` 加解密，`tcp_peer` 调用 |
-| 多节点群聊 | `peer_manager.py` | 维护 `peers` 字典，收到消息转发给其他 conn |
-| 在线列表 | `peer_manager.py` + `ui/app.py` | `on_peer_change` 回调刷新 Listbox |
-| 日志 | `core/logger.py` | 记录连接、断开、异常 |
-
-**核心建议**：文件可以少，但 `protocol / 传输 / 管理 / UI` 这四层边界一定要守住。作业答辩时，你能指着目录说“协议和传输解耦、GUI 和网络通过队列通信”，就已经比单文件堆代码高一个档次了。
-
-## 七、UDP 自动发现的实际实现与联调要点
-
-当前代码已经实现了自动发现 + 自动建链，答辩时可以直接对着下面几条讲：
-
-1. **报文格式**：JSON，含 `magic`（`VECHAT_DISCOVERY`，用来过滤无关 UDP 包）、`node_id`（`uuid4().hex`，节点唯一标识，收到自己的包直接丢弃）、`nickname`、`tcp_port`。每 3 秒广播一次。
-2. **在线判定**：`last_seen` 超过 10 秒没有刷新就判定离线，由清理线程回调 `on_peer_lost`。
-3. **建链规则**：两端都在广播，若双方都主动连会产生两条 TCP 连接、消息收两遍。因此只让 `node_id` 字典序更小的一端拨号，另一端等对方连进来。
-4. **广播目标**：`255.255.255.255` 只从默认网卡发出，所以在 `_resolve_targets()` 里额外加入了 `127.0.0.1`（同机双实例）和各网卡的定向广播，避免 VPN / VMware / Hyper-V 多网卡环境下漏发。定向广播的掩码前缀由 `config.py` 的 `BROADCAST_PREFIX` 控制（家用 /24 填 24，大网段填 16），还想额外往哪发就写进 `BROADCAST_TARGETS`。
-5. **回调约定**：`on_peer_found(ip, nickname, tcp_port, node_id)`，`on_peer_lost` 同签名。`PeerManager` 统一包装成 `("peer_found" | "peer_lost" | "connected" | "connect_failed", ...)` 塞进 `event_queue`，UI 只认这四种事件。
-6. **身份握手**：`node_id` 是发现阶段才拿到的，而 TCP 连接在对端看来只是一个随机源端口。所以拨号成功后立刻发一行 `\x01VECHAT_HELLO {"node_id":...}`，接收端解析后把 `node_id → conn` 记进 `_node_conns`，这行不显示在聊天区。单发送就靠这张表精确投递，找不到时再按 IP 兜底。
-7. **单发 / 群发**：`PeerManager.send(text, target_node_id=None)`，`None` 走 `tcp.broadcast()` 发给所有已连接节点，传入 `node_id` 则只写那一条连接，返回成功送达的连接数。
-
-联调注意（跨机器发现不了时按顺序排查）：
-
-```text
-1. 两台机器是否在同一网段：ping 得通、能互访；
-2. Windows 防火墙是否放行入站 UDP 5100（专用网络即可）；
-3. 是否装了 VPN / 虚拟机网卡：会抢走 255.255.255.255 的出口，此时靠定向广播兜底（前缀见 `BROADCAST_PREFIX`）；
-4. 端口占用：发现端口从 5100 起，被占用或被拦截就顺延到 5101、5102（`DISCOVERY_PORT_SPAN`），三个候选端口会同时广播，两端即使落在不同端口也能互相发现；
-5. 网段不是 /24：把 `config.py` 的 `BROADCAST_PREFIX` 改成实际前缀，或直接把广播地址填进 `BROADCAST_TARGETS`。
-
-碰到 `PermissionError: [WinError 10013] 以一种访问权限不允许的方式做了一个访问套接字的尝试`（UDP `bind` 时报），说明本机不让你占这个端口，常见两类原因：
-
-```text
-① 端口落在系统保留段（Hyper-V / WSL / Docker 会预留一段）：
-   netsh int ipv4 show excludedportrange protocol=udp
-   命中就在 config.py 里把 DISCOVERY_PORT 改成保留段以外的端口；
-② 安全软件拦了新的 exe（打包版第一次运行最容易触发）：
-   把这个 exe 加进信任 / 放行列表，或临时退出安全软件再试。
-```
-
-程序不会因为这一条报错直接崩：三个候选端口全不可用时自动降级成"手动连接模式"，日志区提示"自动发现不可用"，此时填对方 `IP:端口` 点 Connect 照样能聊天、能单发。
-
-本机双实例演示：
+离线安装 `cryptography`（目标机没有网络时）：
 
 ```bash
-python main.py     # 第一个实例 → 5000
-python main.py     # 第二个实例 → 自动顺延到 5001
+pip download cryptography -r requirements.txt --only-binary=:all: -d wheels
+pip install --no-index --find-links wheels -r requirements.txt
 ```
 
-启动后先在启动界面里填昵称。两个窗口 3 秒内右侧“在线用户”会出现对方，日志区依次打印“发现新用户 / 已自动连接”，无需再手动填 IP 点 Connect。发送框右边的下拉框默认是“群发”，切到“单发”后先在右侧列表里选中一个人再点 Send，消息只会写进那一条连接。
+`cryptography` 提供 abi3 wheel，不需要 Rust / MSVC。
 
-## 八、打包成 exe
+### 数据文件位置
+
+| 文件 | 位置 |
+|---|---|
+| `settings.json` | 应用目录（源码运行 = 项目根目录）；不可写时 `%APPDATA%/VeChat/settings.json` |
+| `received_files/` | 应用目录（打包后与 exe 同级） |
+| 发送中的半成品 | `received_files/xxx.part`，完成或失败后删除 |
+
+## 协议
+
+每行一个 JSON 对象，UTF-8，`\n` 结尾；`ensure_ascii=True`，所以整行 ASCII，中文昵称/文件名安全；二进制一律 base64。
+
+握手前只接受明文 `hello`：
+
+```json
+{"type":"hello","version":1,"node_id":"...","nickname":"小明","tcp_port":5000,"public_key":"<base64 32B X25519 公钥>"}
+```
+
+握手后只接受密文外壳：
+
+```json
+{"type":"enc","nonce":"<base64 12B>","data":"<base64 AES-GCM 密文+tag>"}
+```
+
+`enc` 解密后的内部消息：
+
+| type | 字段 |
+|---|---|
+| `chat` | `text`, `ts` |
+| `file_begin` | `file_id`, `name`, `size` |
+| `file_chunk` | `file_id`, `seq`, `data`(base64) |
+| `file_end` | `file_id`, `sha256` |
+| `file_abort` | `file_id`, `reason` |
+
+校验规则：版本不符、自连（`node_id` 等于自己的）、缺公钥、公钥长度不是 32 字节→ 关闭连接并报 `handshake_failed`；握手超时 5 秒（`HELLO_TIMEOUT`）；单行上限 256 KiB（`protocol.MAX_LINE`）。
+
+### 加密细节
+
+1. 每个会话生成一对临时 X25519 密钥（不落盘）；
+2. 握手交换公钥后 `ECDH` 得到共享密钥，共享密钥全零（低阶点）直接拒绝；
+3. `HKDF-SHA256(length=64, salt=排序后的双方 node_id, info=b"vechat/session/v1")`；
+4. 按 `node_id` 字典序分配方向：小的发 `okm[:32]`、收 `okm[32:]`，大的相反 —— 两个方向不用同一把 key，避免 nonce 复用；
+5. `AES-256-GCM`，`nonce` 每次随机 12 字节，AAD 固定 `VECHAT-ENC-V1`；
+6. 指纹 = 两把公钥排序拼接后 sha256 的前 16 个 hex 字符，**双方算出来相同**，供人工比对。
+
+### 会话与重复连接
+
+- 拨号方连上后立即发 `hello`，接受方收到后回发自己的 `hello`，双方派生密钥后进入 ready；
+- 同一 `node_id` 出现第二条 ready 会话时才裁决：**保留由 node_id 较小一方拨出的那条**，另一条静默关闭（不误报 `disconnected`）；
+- 出站拨号用 `_pending`（IP+端口）和 `_connecting`（node_id）防双击；入站连接自动接受（这不是“上线即自动连接”——主动建链仍必须由用户点击）。
+
+## 文件传输
+
+发送端：
+
+- 只接受普通文件（拒绝目录），单文件上限 2 GiB（`MAX_FILE_SIZE`）；
+- 文件名先净化再发送；
+- 64 KiB 一块，逐块 base64 + sha256，最后发 `file_end`；
+- 进度事件节流到 0.1 秒一次；失败或断线发 `file_abort`。
+
+接收端：
+
+- 净化文件名：两种斜杠都当路径分隔符（`../../etc/passwd` → `passwd`）、去掉控制字符和 `<>:"/\\|?*`、去首尾空格和尾部点、Windows 保留名（`CON`/`NUL`/`COM1`…）前加 `_`、超长截断但保留扩展名；
+- 在 `received_files/` 下用 `xb` 打开 `最终名.part`，用 `name`、`name (1).ext`… 避开重名；
+- 校验 chunk 顺序、base64、声明大小，任何异常立即中止并删除 `.part`；
+- `file_end` 时比对大小与 sha256，一致后 `os.replace` 原子改名；
+- 同一条会话最多同时接收 4 个文件（`MAX_ACTIVE_INCOMING`）。
+
+## 线程模型
+
+```
+Tk 主线程 ── 每 100ms 轮询 manager.poll_events()
+     ▲                     │
+     │  event_queue        ├── 发现线程（UDP 收包）→ peer_found/lost
+     │                     ├── accept/接收线程（Session）→ message/file_*
+     └─────────────────────┴── 拨号/发送文件 worker → connecting/connected/file_*
+```
+
+- 网络线程只 `put` 事件，绝不碰控件；
+- 会话内所有发送共用一把 `send_lock`，锁只覆盖单次 `sendall`，聊天可以插在文件块之间；
+- `disconnect` / 拨号 / 发送文件都在 worker 线程执行，UI 不阻塞。
+
+## 安全边界（务必阅读）
+
+- 公钥没有身份认证，局域网内仍存在 **MITM**：攻击者可以中间人替换公钥。
+  程序只提供指纹供双方**当面/电话/其他可信渠道**比对，不宣称身份认证。
+- AEAD 保证机密性与完整性，**不防重放**（重放窗口受 TCP 连接约束，后续可加序号 + AAD）。
+- `settings.json` 只存昵称，不存密钥。
+
+## 打包
 
 ```bash
-pip install pyinstaller
-pyinstaller --noconfirm --onefile --windowed --name VeChat main.py
+venv/Scripts/python.exe -m PyInstaller --noconfirm VeChat.spec
 ```
 
-- `--windowed` 会去掉控制台窗口，所以所有异常都必须自己接住并弹框提示，当前代码已经做了：TCP 端口全占不到会弹"启动失败"，UDP 发现端口被拦会降级并在聊天区提示，不会再出现 PyInstaller 那个 `Unhandled exception in script` 的白框。
-- 打包版在别人电脑上第一次运行，Windows 防火墙会弹"是否允许访问网络"，选"专用网络"；如果被 360 / 电脑管家 / 火绒直接拦了 socket，表现就是上面那个 10013。
-- 端口是运行时自己找的，所以**不需要**在任何机器上预先占端口；只要两边在同一个局域网且发现端口没被拦，就能自动互相看到。
+- `upx=False`（见 `VeChat.spec`）：UPX 压缩可能破坏 `cryptography` 的 Rust DLL；
+- PyInstaller 6 通常能自动收集 `cryptography`；若运行时报 `ModuleNotFoundError: cryptography.hazmat.bindings._rust`，在 spec 的 `hiddenimports` 里加上该模块后重打包；
+- 打包后 `received_files/` 和 `settings.json` 在 exe 同级；若 exe 放在 Program Files 这类只读目录，配置自动回退到 `%APPDATA%/VeChat`。
+
+## 测试
+
+```bash
+venv/Scripts/python.exe -m unittest discover -s tests -t . -v
+```
+
+覆盖：settings 往返/损坏回退、协议编解码与非法报文、密钥派生/加解密/指纹/低阶点、文件名净化与重名、`.part` 清理。测试不 import tkinter。
+
+## 故障排查
+
+1. **看不到联系人**：确认同一网段、能互 ping；Windows 防火墙放行入站 **UDP 5100**；有多网卡/VPN 时靠定向广播兜底（`BROADCAST_PREFIX` 改成实际前缀，或把广播地址写进 `BROADCAST_TARGETS`）。
+2. **UDP 端口被系统保留**：`netsh int ipv4 show excludedportrange protocol=udp`，命中就把 `config.DISCOVERY_PORT` 改到保留段之外；程序会顺延 `DISCOVERY_PORT_SPAN` 个端口，仅绑定一个收包，三个端口都会广播。
+3. **`PermissionError [WinError 10013]`**：端口被保留或被安全软件拦截；三个候选都不可用时降级为“手动连接模式”，左侧填对方 `IP:端口` 仍可用。
+4. **列表能看到对方但“连接”失败**：检查对方 TCP 入站是否被防火墙拦截（端口显示在窗口标题和联系人行上，运行时自动从 5000 顺延）。
+5. **指纹不一致**：会话被中间人替换或连到了错误进程，立即断开。
+
+## 与旧版的区别
+
+- 删除了“发现即自动连接”，改为联系人列表 + 手动连接；
+- 删除了 `\x01VECHAT_HELLO` 身份行（现在由 JSON `hello` 信封承担握手与公钥交换）；
+- 删除 `_node_conns` / `_hello_sent` / `_dialed` 三套连接记账，统一到 `Session`；
+- `pretocol.py`（拼写错误）替换为 `protocol.py`，纯文本行改为 JSON 行。
