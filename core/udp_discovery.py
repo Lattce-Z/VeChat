@@ -1,31 +1,32 @@
+"""UDP 局域网发现：无状态的「发现传感器」。
+
+只广播自己、解析别人的广播并回调 `on_peer_seen(node_id, ip, nickname, tcp_port)`。
+节点表、在线/离线判定全部由 PeerManager 维护。
+"""
+
+import json
 import socket
 import threading
-import json
-import time
-import uuid
 
 
 class UdpDiscovery:
     MAGIC = "VECHAT_DISCOVERY"
 
-    def __init__(self, tcp_port, nickname, on_peer_found, on_peer_lost=None,
-                 discovery_port=5100, broadcast_interval=3, peer_timeout=10,
+    def __init__(self, tcp_port, nickname, node_id, on_peer_seen,
+                 discovery_port=5100, broadcast_interval=3,
                  extra_targets=None, subnet_prefix=24, port_span=3):
         self._tcp_port = tcp_port
         self._nickname = nickname
-        self._on_peer_found = on_peer_found
-        self._on_peer_lost = on_peer_lost
+        self._node_id = node_id
+        self._on_peer_seen = on_peer_seen
         self._discovery_port = discovery_port
         self._broadcast_interval = broadcast_interval
-        self._peer_timeout = peer_timeout
         self._extra_targets = list(extra_targets or [])
         self._subnet_prefix = subnet_prefix
         self._candidate_ports = [discovery_port + i for i in range(max(1, int(port_span)))]
 
-        self.node_id = uuid.uuid4().hex
+        self.node_id = node_id
         self.listen_port = None        # start() 之后记录真正绑上的端口
-        self._peers = {}
-        self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._recv_sock = None
         self._send_sock = None
@@ -33,22 +34,15 @@ class UdpDiscovery:
 
     def start(self):
         self._stop_event.clear()
-
         self._recv_sock, self.listen_port = self._bind_recv()
-
         self._send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._send_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-
         self._targets = self._resolve_targets()
-
-        for target in (self._broadcast_loop, self._recv_loop, self._cleanup_loop):
+        for target in (self._broadcast_loop, self._recv_loop):
             threading.Thread(target=target, daemon=True).start()
 
     def _bind_recv(self):
-        """
-        依次尝试候选端口。WinError 10013 是"以访问权限不允许的方式做了一个访问套接字的尝试"，
-        常见于端口被系统保留（Hyper-V / WSL 段）或被安全软件拦截，换一个端口基本能绕过去。
-        """
+        """依次尝试候选端口。WinError 10013 常见于系统保留端口段或安全软件拦截。"""
         errors = []
         for port in self._candidate_ports:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -75,17 +69,8 @@ class UdpDiscovery:
                 except OSError:
                     pass
 
-    def peers(self):
-        """返回当前已知节点列表，供界面显示在线用户。"""
-        with self._lock:
-            return [dict(p) for p in self._peers.values()]
-
     def _resolve_targets(self):
-        """
-        广播目标列表。255.255.255.255 只会从默认网卡发出，
-        多网卡（VPN / VMware / Hyper-V）机器上容易漏发，所以补上：
-        本机回环（同机双实例互相发现）+ 各网卡的定向广播（掩码前缀可配）。
-        """
+        """广播目标：255.255.255.255 之外补本机回环和各网卡定向广播。"""
         targets = {"255.255.255.255", "127.0.0.1"}
         try:
             for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
@@ -103,7 +88,7 @@ class UdpDiscovery:
 
     @staticmethod
     def _directed_broadcast(ip, prefix):
-        """按掩码前缀算出该网段的广播地址，例如 192.168.1.20/24 -> 192.168.1.255。"""
+        """按掩码前缀算网段广播地址，例如 192.168.1.20/24 → 192.168.1.255。"""
         if not 1 <= prefix <= 32:
             prefix = 24
         try:
@@ -117,7 +102,7 @@ class UdpDiscovery:
     def _broadcast_loop(self):
         packet = json.dumps({
             "magic": self.MAGIC,
-            "node_id": self.node_id,
+            "node_id": self._node_id,
             "nickname": self._nickname,
             "tcp_port": self._tcp_port,
         }).encode("utf-8")
@@ -148,45 +133,13 @@ class UdpDiscovery:
             return
         if not isinstance(info, dict):
             return
-
         if info.get("magic") != self.MAGIC:
             return
         node_id = info.get("node_id")
-        if not node_id or node_id == self.node_id:
+        if not isinstance(node_id, str) or not node_id or node_id == self._node_id:
             return
-
-        ip = addr[0]
         tcp_port = info.get("tcp_port")
-        nickname = str(info.get("nickname", "unknown"))
-        if not isinstance(tcp_port, int):
+        if not isinstance(tcp_port, int) or not 0 < tcp_port <= 65535:
             return
-
-        with self._lock:
-            is_new = node_id not in self._peers
-            if is_new:
-                self._peers[node_id] = {
-                    "node_id": node_id,
-                    "ip": ip,
-                    "tcp_port": tcp_port,
-                    "nickname": nickname,
-                    "last_seen": time.time(),
-                }
-            else:
-                self._peers[node_id]["last_seen"] = time.time()
-
-        if is_new:
-            self._on_peer_found(ip, nickname, tcp_port, node_id)
-
-    def _cleanup_loop(self):
-        while not self._stop_event.wait(2.0):
-            now = time.time()
-            lost = []
-            with self._lock:
-                for node_id, peer in list(self._peers.items()):
-                    if now - peer["last_seen"] > self._peer_timeout:
-                        lost.append(dict(peer))
-                        del self._peers[node_id]
-            for peer in lost:
-                if self._on_peer_lost:
-                    self._on_peer_lost(peer["ip"], peer["nickname"],
-                                       peer["tcp_port"], peer["node_id"])
+        nickname = str(info.get("nickname", "unknown"))
+        self._on_peer_seen(node_id, addr[0], nickname, tcp_port)
