@@ -96,5 +96,75 @@ class TrustedIdentityTest(unittest.TestCase):
         self.assertFalse(settings_mod.set_trusted_identity(None, None))
 
 
+class DiscoveryAndContactsTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self._patchers = [
+            mock.patch.object(settings_mod, "app_dir", lambda: self.dir),
+            mock.patch.object(settings_mod, "_fallback_dir",
+                              lambda: self.dir / "fallback"),
+        ]
+        for patcher in self._patchers:
+            patcher.start()
+
+    def tearDown(self):
+        for patcher in self._patchers:
+            patcher.stop()
+        self._tmp.cleanup()
+
+    def test_discovery_defaults_to_off(self):
+        self.assertFalse(settings_mod.get_discovery_enabled())
+
+    def test_discovery_toggle_persists(self):
+        self.assertTrue(settings_mod.set_discovery_enabled(True))
+        self.assertTrue(settings_mod.get_discovery_enabled())
+        self.assertTrue(settings_mod.set_discovery_enabled(False))
+        self.assertFalse(settings_mod.get_discovery_enabled())
+
+    def test_discovery_rejects_garbage_value(self):
+        settings_mod.save_settings({"udp_discovery": "yes"})
+        self.assertFalse(settings_mod.get_discovery_enabled())
+
+    def test_contacts_empty(self):
+        self.assertEqual(settings_mod.get_contacts(), {})
+
+    def test_upsert_and_read_back(self):
+        self.assertTrue(settings_mod.upsert_contact("n1", "bob", "192.168.1.7", 5001))
+        self.assertEqual(settings_mod.get_contacts()["n1"],
+                         {"nickname": "bob", "ip": "192.168.1.7", "tcp_port": 5001})
+
+    def test_upsert_updates_address_keeps_other(self):
+        settings_mod.upsert_contact("n1", "bob", "10.0.0.2", 5000)
+        settings_mod.upsert_contact("n2", "carol", "10.0.0.3", 5001)
+        settings_mod.upsert_contact("n1", "bobby", "10.0.0.9", 5002)
+        contacts = settings_mod.get_contacts()
+        self.assertEqual(contacts["n1"],
+                         {"nickname": "bobby", "ip": "10.0.0.9", "tcp_port": 5002})
+        self.assertEqual(contacts["n2"]["nickname"], "carol")
+
+    def test_contacts_skip_bad_entries(self):
+        settings_mod.save_settings({"contacts": {
+            "ok": {"nickname": "bob", "ip": "10.0.0.2", "tcp_port": 5000},
+            "bad_port": {"nickname": "x", "ip": "10.0.0.2", "tcp_port": "no"},
+            "bad_ip": {"nickname": "x", "ip": "", "tcp_port": 5000},
+            "bad_nick": {"nickname": "", "ip": "10.0.0.2", "tcp_port": 5000},
+            "not_dict": "x",
+        }})
+        self.assertEqual(set(settings_mod.get_contacts()), {"ok"})
+
+    def test_invalid_upsert_rejected(self):
+        self.assertFalse(settings_mod.upsert_contact("", "bob", "1.1.1.1", 5000))
+        self.assertFalse(settings_mod.upsert_contact("n1", "", "1.1.1.1", 5000))
+        self.assertFalse(settings_mod.upsert_contact("n1", "bob", "", 5000))
+        self.assertFalse(settings_mod.upsert_contact("n1", "bob", "1.1.1.1", 0))
+        self.assertFalse(settings_mod.upsert_contact("n1", "bob", "1.1.1.1", 70000))
+
+    def test_nickname_survives_contact_update(self):
+        settings_mod.save_settings({"nickname": "alice"})
+        settings_mod.upsert_contact("n1", "bob", "1.1.1.1", 5000)
+        self.assertEqual(settings_mod.load_settings()["nickname"], "alice")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -36,6 +36,7 @@ class PeerRecord:
     tcp_port: int
     last_seen: float
     online: bool = True
+    trusted: bool = False       # 是否已通过 TOFU / 用户确认，属于好友
 
     def as_dict(self) -> dict:
         return {
@@ -62,6 +63,7 @@ class PeerManager:
             self._identity_priv = crypto.generate_identity_private()
             self.node_id = uuid.uuid4().hex
         self._identity_pub_b64 = crypto.identity_public_b64(self._identity_priv)
+        self.discovery_enabled = bool(settings.get_discovery_enabled())
 
         self.event_queue = queue.Queue()
         self._lock = threading.RLock()
@@ -76,6 +78,21 @@ class PeerManager:
         self.tcp = None
         self.udp = None
 
+        # 好友表：上次连过的联系人跨重启保留，UDP 关掉也能看到并重连
+        with self._lock:
+            for node_id, contact in settings.get_contacts().items():
+                if node_id == self.node_id:
+                    continue
+                self._peers[node_id] = PeerRecord(
+                    node_id=node_id,
+                    nickname=contact["nickname"],
+                    ip=contact["ip"],
+                    tcp_port=contact["tcp_port"],
+                    last_seen=0.0,
+                    online=False,
+                    trusted=settings.get_trusted_identity(node_id) is not None,
+                )
+
     # ---------- 生命周期 ----------
     def start(self):
         # TCP 先绑端口，UDP 广播才带得出真实端口
@@ -83,7 +100,18 @@ class PeerManager:
         self.tcp.start_listen()
         self.port = self.tcp.port
 
-        self.udp = UdpDiscovery(
+        if self.discovery_enabled:
+            self._start_discovery()
+        else:
+            self._emit({"type": "discovery_disabled"})
+
+        threading.Thread(target=self._housekeeping, daemon=True).start()
+        return self.port
+
+    def _start_discovery(self):
+        if self.tcp is None or self.udp is not None:
+            return
+        udp = UdpDiscovery(
             tcp_port=self.port,
             nickname=self.nickname,
             node_id=self.node_id,
@@ -94,16 +122,33 @@ class PeerManager:
             port_span=DISCOVERY_PORT_SPAN,
         )
         try:
-            self.udp.start()
+            udp.start()
         except OSError as exc:
             # 发现端口全被保留/拦截：不崩，退化成手动连接模式
             self.udp = None
             self._emit({"type": "discovery_failed", "error": str(exc)})
-        else:
-            self._emit({"type": "discovery_ready", "port": self.udp.listen_port})
+            return
+        self.udp = udp
+        self._emit({"type": "discovery_ready", "port": udp.listen_port})
 
-        threading.Thread(target=self._housekeeping, daemon=True).start()
-        return self.port
+    def _stop_discovery(self):
+        udp, self.udp = self.udp, None
+        if udp is not None:
+            udp.stop()
+
+    def set_discovery_enabled(self, enabled) -> bool:
+        """开关 UDP 自动发现；开关状态写进 settings.json，下次启动沿用。"""
+        enabled = bool(enabled)
+        settings.set_discovery_enabled(enabled)
+        with self._lock:
+            self.discovery_enabled = enabled
+        if enabled:
+            if self.tcp is not None:
+                self._start_discovery()
+        else:
+            self._stop_discovery()
+            self._emit({"type": "discovery_disabled"})
+        return True
 
     def stop(self):
         self._stop_event.set()
@@ -166,6 +211,7 @@ class PeerManager:
                     "fingerprint": fingerprint or "",
                     "identity_fingerprint": (session.identity_fingerprint
                                              if connected else ""),
+                    "trusted": bool(connected or (rec is not None and rec.trusted)),
                 })
             return result
 
@@ -345,6 +391,9 @@ class PeerManager:
         first_seen = trusted is None
         if first_seen:
             settings.set_trusted_identity(node_id, session.peer_identity_b64)
+        # 握手成功的对端进入好友表，下次启动即使 UDP 关着也能看到并重连
+        settings.upsert_contact(node_id, session.nickname,
+                                session.addr[0], session.peer_tcp_port)
 
         loser = None
         with self._lock:
@@ -371,7 +420,7 @@ class PeerManager:
             if rec is None:
                 rec = PeerRecord(node_id=node_id, nickname=session.nickname,
                                  ip=session.addr[0], tcp_port=session.peer_tcp_port,
-                                 last_seen=time.time(), online=True)
+                                 last_seen=time.time(), online=True, trusted=True)
                 self._peers[node_id] = rec
             else:
                 rec.nickname = session.nickname
@@ -379,6 +428,7 @@ class PeerManager:
                 rec.tcp_port = session.peer_tcp_port
                 rec.last_seen = time.time()
                 rec.online = True
+                rec.trusted = True
 
         if loser is not None:
             loser.close("duplicate connection")
@@ -398,7 +448,13 @@ class PeerManager:
 
     def trust_peer(self, node_id, identity_b64) -> bool:
         """用户确认后，把对方的新身份写进信任表；之后需重新 connect_peer。"""
-        return settings.set_trusted_identity(node_id, identity_b64)
+        ok = settings.set_trusted_identity(node_id, identity_b64)
+        if ok:
+            with self._lock:
+                rec = self._peers.get(node_id)
+                if rec is not None:
+                    rec.trusted = True
+        return ok
 
     def _prefers(self, session: Session) -> bool:
         """冲突裁决：由 node_id 较小的一方拨出的会话胜出。"""

@@ -68,7 +68,12 @@ class ChatApp:
         left = tk.Frame(outer, width=235)
         left.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 6))
         left.pack_propagate(False)
-        tk.Label(left, text="联系人", anchor=tk.W).pack(fill=tk.X)
+        tk.Label(left, text="好友 / 信任联系人", anchor=tk.W).pack(fill=tk.X)
+        self.discovery_var = tk.BooleanVar(
+            master=self.root,
+            value=bool(getattr(self.manager, "discovery_enabled", False)))
+        ttk.Checkbutton(left, text="UDP 自动发现", variable=self.discovery_var,
+                        command=self._on_toggle_discovery).pack(fill=tk.X, pady=(2, 2))
         self.peer_list = tk.Listbox(left, exportselection=False, activestyle="dotbox")
         self.peer_list.pack(fill=tk.BOTH, expand=True, pady=4)
         self.peer_list.bind("<<ListboxSelect>>", self._on_select)
@@ -112,7 +117,8 @@ class ChatApp:
     # ---------- 联系人列表（增量刷新） ----------
     def _row_label(self, peer: dict) -> str:
         state = STATE_TEXT.get(peer.get("state"), peer.get("state", ""))
-        text = f"{peer['nickname']} [{state}] {peer['ip']}:{peer['tcp_port']}"
+        mark = "✓ " if peer.get("trusted") else ""
+        text = f"{mark}{peer['nickname']} [{state}] {peer['ip']}:{peer['tcp_port']}"
         unread = self._unread.get(peer["node_id"], 0)
         if unread:
             text += f" ({unread})"
@@ -120,8 +126,12 @@ class ChatApp:
 
     def _refresh_peers(self):
         peers = self.manager.peer_list()
-        peers.sort(key=lambda p: ((p.get("nickname") or "").lower(),
-                                  p.get("ip", ""), p.get("tcp_port", 0)))
+        order = {"connected": 0, "connecting": 1, "online": 2, "offline": 3}
+        peers.sort(key=lambda p: (order.get(p.get("state"), 4),
+                                  not p.get("trusted"),
+                                  (p.get("nickname") or "").lower(),
+                                  p.get("ip", ""),
+                                  p.get("tcp_port", 0)))
         desired = [p["node_id"] for p in peers]
 
         # 1) 删掉已不在列表里的行（倒序删除，索引才不飘）
@@ -172,6 +182,8 @@ class ChatApp:
             return
         state = STATE_TEXT.get(peer.get("state"), peer.get("state", ""))
         parts = [peer["nickname"], state, f"{peer['ip']}:{peer['tcp_port']}"]
+        if peer.get("trusted"):
+            parts.append("已信任")
         if peer.get("encrypted"):
             parts.append(f"已加密 会话指纹 {peer.get('fingerprint', '')}")
             self.fingerprint_btn.configure(state=tk.NORMAL)
@@ -331,6 +343,14 @@ class ChatApp:
             self._set_status(text)
 
     # ---------- 操作 ----------
+    def _on_toggle_discovery(self):
+        enabled = bool(self.discovery_var.get())
+        self.manager.set_discovery_enabled(enabled)
+        if enabled:
+            self._set_status("自动发现已开启：UDP 广播已发出")
+        else:
+            self._set_status("自动发现已关闭：只显示已保存的好友")
+
     def _on_connect_selected(self):
         peer = self._selected_peer()
         if peer is None:
@@ -426,7 +446,11 @@ class ChatApp:
         node_id = event.get("node_id")
 
         if kind == "discovery_ready":
+            self.discovery_var.set(True)
             self._set_status(f"自动发现已启动（UDP {event.get('port')}）")
+        elif kind == "discovery_disabled":
+            self.discovery_var.set(False)
+            self._set_status("自动发现已关闭：只显示已保存的好友")
         elif kind == "discovery_failed":
             self._set_status("自动发现不可用，可用左侧「手动连接」填对方 IP:端口")
             self._sys_message(None, f"自动发现不可用：{event.get('error')}")

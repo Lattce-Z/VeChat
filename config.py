@@ -35,6 +35,9 @@ DISCOVERY_PORT_SPAN = 3
 # 超过这么久没收到该节点的广播就判定离线（有活跃会话的节点除外）
 DISCOVERY_TIMEOUT = 10.0
 
+# 自动发现默认关闭：只显示已保存的好友，避免一启动就被同网段陌生设备刷屏
+DISCOVERY_ENABLED_DEFAULT = False
+
 # ---------- 文件传输 ----------
 FILE_CHUNK_SIZE = 64 * 1024          # 每个 file_chunk 的原始字节数
 FILE_RECV_DIR = "received_files"     # 接收目录（位于应用目录下）
