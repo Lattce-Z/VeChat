@@ -1,0 +1,59 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.vechat.app'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.vechat.app"
+        minSdk 26
+        targetSdk 34
+        versionCode 5
+        versionName "0.5.0"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            // 正式包签名：在 ~/.gradle 或环境变量里注入，不要提交 keystore 到 git
+            if (System.getenv('VECHAT_KEYSTORE') != null) {
+                signingConfig signingConfigs.create('release') {
+                    storeFile file(System.getenv('VECHAT_KEYSTORE'))
+                    storePassword System.getenv('VECHAT_STORE_PASS')
+                    keyAlias System.getenv('VECHAT_KEY_ALIAS')
+                    keyPassword System.getenv('VECHAT_KEY_PASS')
+                }
+            }
+        }
+    }
+
+    packaging {
+        resources {
+            excludes += ['META-INF/versions/9/OSGI-INF/MANIFEST.MF', 'META-INF/DUMMY']
+        }
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+dependencies {
+    // 只为了在 Android 上稳定拿到 Ed25519 / X25519 / HKDF。
+    // Android 平台自带的 EdDSA/XDH 支持要到 API 33 才完整，用 BC 才能把 minSdk 压到 26。
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.78.1'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}

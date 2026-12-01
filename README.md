@@ -35,8 +35,20 @@ VeChat/
 ├── ui/
 │   ├── app.py              # 主界面：联系人 / 会话 / 手动连接 / 文件
 │   └── setup.py            # 启动前的昵称窗口
+├── android/                # Android 客户端（独立 Gradle 工程，协议与 core/ 对齐）
 └── tests/                  # 单元测试（不依赖 tkinter）
 ```
+
+## Android 客户端
+
+`android/` 是与桌面端协议逐字节对齐的 Android 客户端源码（Java，minSdk 26，BouncyCastle 提供 Ed25519/X25519），与桌面端共用同一套 `hello` 签名、HKDF 方向分配、AES-GCM 和指纹算法。
+
+- 版本与改动记录见 [`android/README-Android.md`](android/README-Android.md)；
+- 构建：`cd android && ./gradlew :app:assembleDebug`（需要 JDK 17 + Android SDK 34）；
+- 跨语言一致性测试：`cd android && ./gradlew :app:testDebugUnitTest`；
+- 测试向量由桌面端生成：`python android/tools/gen_testvectors.py`。
+
+Android 端的广播发现受 AP 隔离 / 跨子网影响，除 UDP 广播外还提供「扫描本网段」和手动 `IP:端口` 连接；桌面端无需为此改动。
 
 ## 快速开始
 
