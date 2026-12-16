@@ -52,6 +52,8 @@ public final class UdpDiscovery {
     /** 真正来自别人的广播包数（不含本机回环收到的自己那份）。 */
     private volatile int peerPackets = 0;
     private volatile long lastReceivedAt = 0;
+    /** 关掉后就不再周期性外发广播（接收照旧，别人主动播过来仍能看见）。 */
+    private volatile boolean autoSendEnabled = true;
 
     private DatagramSocket recvSocket;
     private DatagramSocket sendSocket;
@@ -112,6 +114,14 @@ public final class UdpDiscovery {
 
     public long getLastReceivedAt() {
         return lastReceivedAt;
+    }
+
+    public void setAutoSendEnabled(boolean on) {
+        autoSendEnabled = on;
+    }
+
+    public boolean isAutoSendEnabled() {
+        return autoSendEnabled;
     }
 
     /** 立即广播一轮，不等下一个 3 秒周期。 */
@@ -202,6 +212,15 @@ public final class UdpDiscovery {
     private void sendLoop() {
         byte[] packet = buildPacket();
         while (running) {
+            if (!autoSendEnabled) {
+                try {
+                    Thread.sleep(Config.DISCOVERY_INTERVAL_MS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                continue;
+            }
             List<InetAddress> targets = resolveTargets();
             for (InetAddress target : targets) {
                 for (int port : candidatePorts) {

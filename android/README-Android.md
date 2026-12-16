@@ -1,4 +1,4 @@
-# VeChat Android 0.5.0
+# VeChat Android 0.6.0
 
 云端（Ubuntu 22.04 + cmdline-tools + Gradle 8.7 + JDK 17）构建，与桌面端 `core/` 协议逐字节对齐。
 
@@ -26,6 +26,13 @@
 | `VeChatService.java` | 桌面端没有，Android 必须的前台服务保活 |
 
 单文件 256 KiB 上限、64 KiB 文件块、seq 连续校验、sha256 校验、重名 `(1)(2)` 去重、`.part` → rename 原子落盘，都按桌面端逻辑实现。
+
+## 0.6.0 改了什么（自动发现开关 + 通讯录）
+
+1. **「自动发现」勾选框**：默认开启，关掉后 `UdpDiscovery` 的发送线程空转、不再每 3 秒往外广播；接收线程照旧，别人的播报还能收进来。状态存 SharedPreferences，重启保持；上线时通过 `VeChatService.EXTRA_AUTO_DISCOVERY` 带进 `Engine.start(ctx, nick, auto)`。
+2. **设备列表变成「设备与好友（N）」并支持收起**：右上「收起/展开」按钮把整块列表折起来，聊天区变大；折叠状态也记在 SharedPreferences。
+3. **通讯录（好友/信任列表）**：新增 `TrustedStore`，用 SharedPreferences 存 JSON 数组 `{node_id, nickname, ip, port, last_ts}`。**任何一次握手成功自动入库**（电脑拨进来也算），同一 node_id 只留一条。列表里会同时显示"当前在线的实时会话"和"通讯录里但暂不在线的"，后者点一下就直连上次的 IP:端口。
+4. **长按删除**：通讯录条目长按弹确认框，删的是本地记录，不影响当前会话。
 
 ## 0.5.0 改了什么（发消息时好时坏）
 
@@ -64,7 +71,7 @@
 
 ## 装与联调
 
-1. 手机允许"安装未知来源"，装 `VeChat-android-0.5.0-debug.apk`（debug 签名，仅自用）。
+1. 手机允许"安装未知来源"，装 `VeChat-android-0.6.0-debug.apk`（debug 签名，仅自用）。
 2. 打开 App → 填昵称 → 点"上线"（首次会弹通知权限，必须给，否则前台服务降级、后台容易被杀）。
 3. Windows 端启动 VeChat，两边**同一个 WiFi**。
 4. 各自列表里出现对方（最多 3 秒一轮广播）→ 点一下 → 日志出现 `✓ 完成握手` → 发消息 / 发文件。
@@ -86,18 +93,10 @@
 
 ## 构建命令（云端复现）
 
-仓库里 Android 工程位于 `android/`（与桌面端 `core/` 同级）：
-
 ```bash
 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
-export ANDROID_HOME=/path/to/android-sdk
-cd android
+export ANDROID_HOME=/home/user/android-sdk
+cd VeChatAndroid
 ./gradlew :app:testDebugUnitTest    # 跨语言一致性
 ./gradlew :app:assembleDebug        # 出包
-```
-
-跨语言测试向量由 `tools/gen_testvectors.py` 生成，路径按仓库结构自动定位：
-
-```bash
-python android/tools/gen_testvectors.py
 ```

@@ -6,12 +6,10 @@
 
 import base64
 import json
+import os
 import sys
-from pathlib import Path
 
-# 仓库根目录（本文件位于 <repo>/android/tools/），桌面端 core/ 在根目录下
-REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, "/home/user/VeChat")
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -94,8 +92,8 @@ def main():
     assert crypto.verify_hello(alice_id_priv.public_key(), ALICE_ID,
                               alice_x.public_key().public_bytes_raw(), alice_sig)
 
-    out = REPO_ROOT / "android" / "app" / "src" / "test" / "resources" / "testvectors.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
+    out = "/home/user/Doubao/chats/38457578028800258/VeChatAndroid/app/src/test/resources/testvectors.json"
+    os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w", encoding="utf-8") as fh:
         json.dump(vector, fh, ensure_ascii=False, indent=2)
     print("wrote", out)

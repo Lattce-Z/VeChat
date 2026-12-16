@@ -18,6 +18,7 @@ public class VeChatService extends Service {
     public static final String ACTION_START = "com.vechat.app.START";
     public static final String ACTION_STOP = "com.vechat.app.STOP";
     public static final String EXTRA_NICKNAME = "nickname";
+    public static final String EXTRA_AUTO_DISCOVERY = "auto_discovery";
 
     private static final String CHANNEL_ID = "vechat-online";
     private static final int NOTIFICATION_ID = 1001;
@@ -35,7 +36,8 @@ public class VeChatService extends Service {
         String nickname = intent == null ? null : intent.getStringExtra(EXTRA_NICKNAME);
         createChannel();
         startForeground(NOTIFICATION_ID, buildNotification());
-        Engine.get().start(this, nickname);
+        boolean auto = intent == null || intent.getBooleanExtra(EXTRA_AUTO_DISCOVERY, true);
+        Engine.get().start(this, nickname, auto);
         return START_STICKY;
     }
 

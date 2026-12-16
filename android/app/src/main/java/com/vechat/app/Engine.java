@@ -122,6 +122,10 @@ public final class Engine implements UdpDiscovery.Listener, Session.Listener {
     // ---------- 启动 / 停止 ----------
 
     public synchronized void start(Context ctx, String nick) {
+        start(ctx, nick, true);
+    }
+
+    public synchronized void start(Context ctx, String nick, boolean autoDiscover) {
         if (running) return;
         this.context = ctx.getApplicationContext();
         this.nickname = (nick == null || nick.trim().isEmpty()) ? Config.DEFAULT_NICKNAME : nick.trim();
@@ -139,6 +143,7 @@ public final class Engine implements UdpDiscovery.Listener, Session.Listener {
         running = true;
 
         discovery = new UdpDiscovery(this.context, this.nickname, identity.nodeId, tcpPort, this);
+        discovery.setAutoSendEnabled(autoDiscover);
         try {
             discovery.start();
             Log.i(TAG, "discovery on udp " + discovery.getListenPort() + ", tcp " + tcpPort);
@@ -397,6 +402,15 @@ public final class Engine implements UdpDiscovery.Listener, Session.Listener {
                 // 探测阶段本来就可能有主机中途关端口
             }
         }, "vechat-dial-quiet").start();
+    }
+
+    /** 自动发现开关：关掉只停周期性外发，被动接收还在。 */
+    public void setAutoDiscovery(boolean on) {
+        if (discovery != null) discovery.setAutoSendEnabled(on);
+    }
+
+    public boolean isAutoDiscoveryOn() {
+        return discovery == null || discovery.isAutoSendEnabled();
     }
 
     /** 立刻再广播一轮（广播包被丢或刚开机时用）。 */
